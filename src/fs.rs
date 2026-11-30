@@ -670,9 +670,17 @@ impl EncFs {
             .load(self.cipher.as_ref(), backing_dir)
             .map_err(|e| {
                 if e.is_damaged() {
-                    error!("Directory {:?} is unreadable: {}", backing_dir, e);
+                    error!(
+                        "Directory {:?} is unreadable: {}",
+                        self.backing_name(backing_dir),
+                        e
+                    );
                 } else {
-                    debug!("No directory IVs for {:?}: {}", backing_dir, e);
+                    debug!(
+                        "No directory IVs for {:?}: {}",
+                        self.backing_name(backing_dir),
+                        e
+                    );
                 }
                 e.errno()
             })
@@ -698,7 +706,10 @@ impl EncFs {
             }
         };
         if cached.id != id {
-            debug!("Directory {:?} was replaced while in use", backing_dir);
+            debug!(
+                "Directory {:?} was replaced while in use",
+                self.backing_name(backing_dir)
+            );
             self.diriv_cache.forget_if(backing_dir, cached.id);
             return Err(libc::ENOENT);
         }
@@ -861,7 +872,11 @@ impl EncFs {
                 &mut hooks,
             );
             if let Err(e) = copied {
-                error!("rename: copying {:?} failed: {:#}", real_source, e);
+                error!(
+                    "rename: copying {:?} failed: {}",
+                    self.backing_name(&real_source),
+                    self.log_error(&e)
+                );
                 // Best-effort cleanup on failure
                 let _ = recrypt::remove_entry(&real_dest);
                 return Err(recrypt::errno(&e));
@@ -973,7 +988,7 @@ impl EncFs {
         // under the old path, so the rename happens under the write lock,
         // and only if the source is still the entry that was checked.
         let _guard = self.sidecar_write_lock();
-        check_unchanged(real_source, meta)?;
+        self.check_unchanged(real_source, meta)?;
         dest.rename_from(real_source)
     }
 
@@ -998,7 +1013,7 @@ impl EncFs {
         // file or symlink moved by a bare rename(2) would keep a header or
         // target encrypted for its old entry IV, so only the directory that
         // was checked is moved.
-        check_unchanged(real_source, source_meta)?;
+        self.check_unchanged(real_source, source_meta)?;
         let real_dest = &self.encrypt_name_in(real_dest_parent, newname)?;
         self.record_backing("new_path", real_dest);
         let removed = match fs::symlink_metadata(real_dest) {
@@ -1020,7 +1035,7 @@ impl EncFs {
             }
             Err(e) => {
                 if let Some(removed) = removed {
-                    removed.restore(real_dest);
+                    removed.restore(&self.root, real_dest);
                 }
                 Err(io_errno(e))
             }
@@ -1064,7 +1079,7 @@ impl EncFs {
             Err(e) => {
                 error!(
                     "Cannot remove {:?}: damaged {}: {}",
-                    dir,
+                    self.backing_name(dir),
                     diriv::SIDECAR_NAME,
                     e
                 );
@@ -1077,11 +1092,14 @@ impl EncFs {
         let original_mode = grant_dir_access(dir, libc::W_OK | libc::X_OK)?;
         for path in &staged {
             match remove_staged(path) {
-                Ok(true) => warn!("Removed {:?}, left by an interrupted mkdir", path),
+                Ok(true) => warn!(
+                    "Removed {:?}, left by an interrupted mkdir",
+                    self.backing_name(path)
+                ),
                 Ok(false) => {
                     warn!(
                         "Keeping {:?}: left by an interrupted mkdir, but not empty",
-                        path
+                        self.backing_name(path)
                     );
                     restore_dir_mode(dir, original_mode);
                     return Err(libc::ENOTEMPTY);
@@ -1137,7 +1155,11 @@ impl EncFs {
     ) -> OpResult {
         self.copy_file_contents_locked(real_src, dest, src_iv)
             .map_err(|e| {
-                error!("rename: copying {:?} failed: {:#}", real_src, e);
+                error!(
+                    "rename: copying {:?} failed: {}",
+                    self.backing_name(real_src),
+                    self.log_error(&e)
+                );
                 recrypt::errno(&e)
             })?;
         self.copy_entry_metadata(real_src, &dest.real_path, meta)
@@ -1234,7 +1256,11 @@ impl recrypt::Hooks for RenameHooks<'_> {
     }
 
     fn warning(&mut self, path: &Path, error: &anyhow::Error) {
-        warn!("rename: {:?}: {:#}", path, error);
+        warn!(
+            "rename: {:?}: {}",
+            self.fs.backing_name(path),
+            self.fs.log_error(error)
+        );
     }
 }
 
@@ -1317,13 +1343,19 @@ fn sync_xattrs(
         if optional(name.to_bytes()) {
             debug!(
                 "Not carrying xattr {:?} from {:?} to {:?}: {}",
-                name, real_src, real_dst, e
+                name,
+                real_src.file_name().unwrap_or_default(),
+                real_dst.file_name().unwrap_or_default(),
+                e
             );
             Ok(())
         } else {
             warn!(
                 "Failed to carry xattr {:?} from {:?} to {:?}: {}",
-                name, real_src, real_dst, e
+                name,
+                real_src.file_name().unwrap_or_default(),
+                real_dst.file_name().unwrap_or_default(),
+                e
             );
             Err(e.raw())
         }
@@ -1419,7 +1451,11 @@ fn read_stored_xattr(c_path: &CStr, c_name: &CStr) -> Result<Vec<u8>, Errno> {
 /// when it has none; `EIO` when the stored seed is not exactly
 /// [`xattr_name::IV_SEED_LEN`] bytes. The buffer has a spare byte, so a read
 /// that fills it shows an oversized seed even where reads truncate.
-fn read_iv_seed(c_path: &CStr) -> Result<Option<[u8; xattr_name::IV_SEED_LEN]>, libc::c_int> {
+/// A damaged seed is logged by path relative to the volume `root`.
+fn read_iv_seed(
+    c_path: &CStr,
+    root: &Path,
+) -> Result<Option<[u8; xattr_name::IV_SEED_LEN]>, libc::c_int> {
     let mut buf = [0u8; xattr_name::IV_SEED_LEN + 1];
     let len = match passthrough::getxattr_nofollow(c_path, xattr_name::IV_SEED_CNAME, &mut buf) {
         Ok(len) => len,
@@ -1431,7 +1467,7 @@ fn read_iv_seed(c_path: &CStr) -> Result<Option<[u8; xattr_name::IV_SEED_LEN]>, 
         error!(
             "Damaged {} on {:?}: {} bytes",
             xattr_name::IV_SEED_NAME,
-            c_path,
+            backing_name(root, Path::new(OsStr::from_bytes(c_path.to_bytes()))),
             len
         );
         return Err(libc::EIO);
@@ -1546,7 +1582,8 @@ struct RemovedSidecar {
 impl RemovedSidecar {
     /// Re-creates the sidecar with the same bytes, so the names already in
     /// the directory stay valid, and restores the directory's mode.
-    fn restore(self, dir: &Path) {
+    /// A failure is logged by path relative to the volume `root`.
+    fn restore(self, root: &Path, dir: &Path) {
         // Syncing the sidecar opens the directory, which also needs read
         // access. Access granted for the removal includes it.
         let original_mode = match self.original_mode {
@@ -1563,7 +1600,7 @@ impl RemovedSidecar {
                 error!(
                     "Failed to restore {} in {:?}: {}",
                     diriv::SIDECAR_NAME,
-                    dir,
+                    backing_name(root, dir),
                     e
                 );
             }
@@ -1580,17 +1617,6 @@ fn placement_errno(e: libc::c_int) -> libc::c_int {
         libc::ENOTEMPTY | libc::EEXIST | libc::ENOTDIR => libc::EEXIST,
         e => e,
     }
-}
-
-/// Fails with `ENOENT` unless `path` still names the inode `expected` was
-/// read from, i.e. nothing has replaced it since.
-fn check_unchanged(path: &Path, expected: &fs::Metadata) -> OpResult {
-    let meta = fs::symlink_metadata(path).map_err(io_errno)?;
-    if (meta.dev(), meta.ino()) != (expected.dev(), expected.ino()) {
-        debug!("{:?} was replaced during rename", path);
-        return Err(libc::ENOENT);
-    }
-    Ok(())
 }
 
 /// Fails with `EEXIST` if anything, even a dangling symlink, is at `name`
@@ -1696,7 +1722,7 @@ impl EncFs {
             Err(e @ crate::config::FileIvError::Header(_)) => {
                 error!(
                     "Decrypting file header failed: corrupted data in {:?}: {:#}",
-                    backing_path,
+                    self.backing_name(backing_path),
                     anyhow::Error::new(e)
                 );
                 Err(libc::EIO)
@@ -1717,8 +1743,8 @@ impl EncFs {
             .map(|(real_path, _)| real_path)
             .filter(|real_path| is_same_file(real_path, file));
         match current {
-            Some(real_path) => format!("{:?}", real_path),
-            None => format!("{:?} (when opened)", opened_at),
+            Some(real_path) => format!("{:?}", self.backing_name(&real_path)),
+            None => format!("{:?} (when opened)", self.backing_name(opened_at)),
         }
     }
 
@@ -1738,7 +1764,12 @@ impl EncFs {
             let backing = self.log_name(path, file, opened_at);
             error!("{} failed: corrupted data in {}: {}", op, backing, err);
         } else {
-            error!("{} failed for {:?}: {}", op, opened_at, err);
+            error!(
+                "{} failed for {:?}: {}",
+                op,
+                self.backing_name(opened_at),
+                err
+            );
         }
     }
 
@@ -2033,7 +2064,11 @@ impl EncFs {
                 self.log_file_data_error("Truncate", path, file_ref, opened_at, &e);
             } else {
                 // Ordinary failures, such as ENOSPC, are the caller's to report.
-                debug!("Truncate failed for {:?}: {}", opened_at, e);
+                debug!(
+                    "Truncate failed for {:?}: {}",
+                    self.backing_name(opened_at),
+                    e
+                );
             }
             e.raw_os_error().unwrap_or(libc::EIO)
         })
@@ -2255,7 +2290,8 @@ impl EncFs {
             let Some(name_str) = file_name.to_str() else {
                 warn!(
                     "Skipping non-UTF-8 backing filename {:?} in {:?}",
-                    file_name, real_path
+                    file_name,
+                    self.backing_name(&real_path)
                 );
                 continue;
             };
@@ -2717,7 +2753,11 @@ impl EncFs {
             diriv::sync_sidecar(&sidecar, &staged.dir, owner.is_some())
         })();
         if let Err(e) = result {
-            error!("Failed to build new directory {:?}: {}", entry.real_path, e);
+            error!(
+                "Failed to build new directory {:?}: {}",
+                self.backing_name(&entry.real_path),
+                e
+            );
             staged.discard();
             return Err(io_errno(e));
         }
@@ -2788,7 +2828,7 @@ impl EncFs {
                 Ok(())
             }
             Err(e) => {
-                removed.restore(real_path);
+                removed.restore(&self.root, real_path);
                 Err(io_errno(e))
             }
         }
@@ -2934,7 +2974,7 @@ impl EncFs {
                 Err(libc::EACCES) => {
                     debug!(
                         "Seed of {:?} unreadable; listing plain names only",
-                        real_path
+                        self.backing_name(&real_path)
                     );
                     None
                 }
@@ -2967,7 +3007,8 @@ impl EncFs {
                 // Stored in the retired path-IV format; unreadable.
                 debug!(
                     "Skipping xattr without a seed on {:?}: {}",
-                    real_path, name_str
+                    self.backing_name(&real_path),
+                    name_str
                 );
                 continue;
             };
@@ -3030,7 +3071,7 @@ impl EncFs {
         if let Some(iv) = state.cached_xattr_iv() {
             return Ok(Some(iv));
         }
-        let Some(seed) = read_iv_seed(c_path)? else {
+        let Some(seed) = read_iv_seed(c_path, &self.root)? else {
             return Ok(None);
         };
         let iv = self.xattr_iv_from_seed(&seed)?;
@@ -3130,13 +3171,35 @@ fn trace_request_id(caller: &Request) -> TraceUnsigned<u64> {
 /// `new_path`, for rename and link) empty, and records it once, where it
 /// resolves the entry to its backing path.
 impl EncFs {
-    /// How the backing path `real_path` appears in a span: relative to the
-    /// volume root, so only encrypted names show.
+    /// How the backing path `real_path` is named in logs and spans: relative
+    /// to the volume root, so only encrypted names show, and nothing of
+    /// where the volume is.
+    fn backing_name(&self, real_path: &Path) -> PathBuf {
+        backing_name(&self.root, real_path)
+    }
+
+    /// `error` and its causes, for a log message, with the backing paths
+    /// they name (such as [`recrypt`]'s) relative to the volume root as
+    /// [`Self::backing_name`] gives them.
+    fn log_error(&self, error: &anyhow::Error) -> String {
+        without_root(&self.root, &format!("{error:#}"))
+    }
+
+    /// How the backing path `real_path` appears in a span (see
+    /// [`Self::backing_name`]).
     fn trace_backing(&self, real_path: &Path) -> tracing::field::DisplayValue<String> {
-        tracing::field::display(match real_path.strip_prefix(&self.root) {
-            Ok(relative) => format!("/{}", relative.display()),
-            Err(_) => real_path.display().to_string(),
-        })
+        tracing::field::display(self.backing_name(real_path).display().to_string())
+    }
+
+    /// Fails with `ENOENT` unless `path` still names the inode `expected` was
+    /// read from, i.e. nothing has replaced it since.
+    fn check_unchanged(&self, path: &Path, expected: &fs::Metadata) -> OpResult {
+        let meta = fs::symlink_metadata(path).map_err(io_errno)?;
+        if (meta.dev(), meta.ino()) != (expected.dev(), expected.ino()) {
+            debug!("{:?} was replaced during rename", self.backing_name(path));
+            return Err(libc::ENOENT);
+        }
+        Ok(())
     }
 
     /// Records `real_path` as the current operation's `field`.
@@ -3146,6 +3209,46 @@ impl EncFs {
             span.record(field, self.trace_backing(real_path));
         }
     }
+}
+
+/// The backing path `real_path` as logs name it: relative to the volume
+/// `root`, as `/` followed by the encrypted names under it. A path outside
+/// the root is left as it is.
+fn backing_name(root: &Path, real_path: &Path) -> PathBuf {
+    match real_path.strip_prefix(root) {
+        Ok(relative) => Path::new("/").join(relative),
+        Err(_) => real_path.to_path_buf(),
+    }
+}
+
+/// `text` with the paths in it under the volume `root` made relative to it,
+/// as [`backing_name`] makes them: `root` itself becomes `/`, and `root/`
+/// at the start of a longer path becomes `/`. Where the root is followed by
+/// anything else, it is a longer name that only starts the same way, and is
+/// left alone.
+fn without_root(root: &Path, text: &str) -> String {
+    let root = root.to_string_lossy();
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(root) {
+        let after = &rest[at + root.len()..];
+        out.push_str(&rest[..at]);
+        match after.chars().next() {
+            Some('/') => {}
+            None => out.push('/'),
+            Some(c) if c.is_whitespace() || matches!(c, ':' | '"' | '\'' | ')' | ',') => {
+                out.push('/')
+            }
+            Some(_) => out.push_str(root),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 impl rpc::Mount for EncFs {
@@ -3728,7 +3831,7 @@ impl PathFilesystem for EncFs {
         diriv::open_dir_to_sync(&real_path)
             .and_then(|dir| diriv::sync_file(&dir, datasync))
             .map_err(|e| {
-                warn!("fsyncdir {:?} failed: {}", real_path, e);
+                warn!("fsyncdir {:?} failed: {}", self.backing_name(&real_path), e);
                 Errno::from(io_errno(e))
             })
     }
@@ -4409,7 +4512,7 @@ mod tests {
                 // Exercise rollback after removing the sidecar, as a failed
                 // rmdir or replacement would do.
                 let removed = vol.fs.remove_sidecar_of_empty_dir(&real).unwrap();
-                removed.restore(&real);
+                removed.restore(&vol.fs.root, &real);
                 assert_owner(&crate::diriv::sidecar_path(&real));
             }
         }
@@ -4678,12 +4781,19 @@ mod tests {
         let file = dir.path().join("f");
         std::fs::write(&file, b"").unwrap();
         let seed_name = crate::xattr_name::IV_SEED_CNAME;
-        assert_eq!(read_iv_seed(&c_path(&file)), Ok(None));
+        assert_eq!(read_iv_seed(&c_path(&file), dir.path()), Ok(None));
         set_raw_xattr(&file, seed_name, &[5u8; 16]);
-        assert_eq!(read_iv_seed(&c_path(&file)), Ok(Some([5u8; 16])));
+        assert_eq!(
+            read_iv_seed(&c_path(&file), dir.path()),
+            Ok(Some([5u8; 16]))
+        );
         for len in [15, 17, 64] {
             set_raw_xattr(&file, seed_name, &vec![5u8; len]);
-            assert_eq!(read_iv_seed(&c_path(&file)), Err(libc::EIO), "{len} bytes");
+            assert_eq!(
+                read_iv_seed(&c_path(&file), dir.path()),
+                Err(libc::EIO),
+                "{len} bytes"
+            );
         }
     }
 
@@ -4726,8 +4836,11 @@ mod tests {
         assert_eq!(fs.do_truncate(Some(path), None, 200), Err(libc::EIO));
 
         let name = fs.log_name(Some(path), &handle.file, &handle.backing_path);
-        assert_eq!(name, format!("{:?}", real));
+        // Relative to the volume root, as spans name it.
+        let relative = super::backing_name(&vol.root, &real);
+        assert_eq!(name, format!("{:?}", relative));
         assert!(!name.contains("secret-name"));
+        assert!(!name.contains(&*vol.root.to_string_lossy()));
 
         // Once the path leads elsewhere, the path the file was opened at
         // names it.
@@ -4742,7 +4855,7 @@ mod tests {
             0,
         )
         .unwrap();
-        let opened_at = format!("{:?} (when opened)", real);
+        let opened_at = format!("{:?} (when opened)", relative);
         assert_eq!(
             fs.log_name(Some(path), &handle.file, &handle.backing_path),
             opened_at
@@ -4787,6 +4900,73 @@ mod tests {
                 .is_err()
         );
         assert_ne!(fresh.cached_xattr_iv(), Some(iv));
+    }
+
+    /// Log messages name backing paths relative to the volume root, as spans
+    /// do, so where the volume lives doesn't leave the host with them.
+    #[test]
+    fn logs_name_backing_paths_relative_to_the_root() {
+        #[derive(Clone, Default)]
+        struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Logged {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let vol = DirIvVolume::new("relative_log_paths");
+        let fs = &vol.fs;
+        fs.create_impl(caller(), Path::new("/"), OsStr::new("f"), 0o644, 0)
+            .unwrap();
+        let (real, _) = fs.encrypt_path(Path::new("/f")).unwrap();
+        set_raw_xattr(&real, crate::xattr_name::IV_SEED_CNAME, &[9u8; 5]);
+
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let state = caller_of(fs, "/f");
+            let read = fs.getxattr_impl(&state, Path::new("/f"), OsStr::new("user.a"));
+            assert_eq!(read.err(), Some(libc::EIO));
+        });
+        let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        let relative = super::backing_name(&vol.root, &real);
+        assert!(relative.starts_with("/"), "{relative:?}");
+        assert!(
+            logged.contains(&format!("{relative:?}")),
+            "{relative:?} not in {logged}"
+        );
+        assert!(
+            !logged.contains(&*vol.root.to_string_lossy()),
+            "root in {logged}"
+        );
+    }
+
+    /// Paths under the root in error text are made relative to it, and
+    /// nothing else is changed.
+    #[test]
+    fn error_text_names_paths_relative_to_the_root() {
+        for root in ["/v/enc", "/v/enc/"] {
+            let root = Path::new(root);
+            for (given, expected) in [
+                ("copying /v/enc/a/b failed", "copying /a/b failed"),
+                ("syncing /v/enc", "syncing /"),
+                ("syncing /v/enc: EIO", "syncing /: EIO"),
+                ("\"/v/enc\" and /v/enc/x", "\"/\" and /x"),
+                ("/v/encx/y is elsewhere", "/v/encx/y is elsewhere"),
+                ("no paths", "no paths"),
+            ] {
+                assert_eq!(super::without_root(root, given), expected, "{root:?}");
+            }
+        }
+        assert_eq!(super::without_root(Path::new("/"), "/a/b"), "/a/b");
     }
 
     /// An inode number can come back for a new inode while a deleted one's
@@ -5184,8 +5364,12 @@ mod tests {
         let root = vol.fs.root_state();
         let at_root = || PathNodeRef::new(Some(Path::new("/")), &root);
         let exported = Collect::default();
-        let (layer, pending) = crate::telemetry::deferred_layer("http://unused".to_string());
-        tracing::subscriber::with_default(crate::logging_subscriber(false, layer), || {
+        let endpoint = crate::telemetry::parse_endpoint("http://unused").unwrap();
+        let level = crate::LogLevel::without_env(false);
+        let (layer, pending) = crate::telemetry::deferred_layer(endpoint, &level);
+        let exporting = pending.exporting.clone();
+        let subscriber = crate::logging_subscriber(&level, layer, Some(exporting));
+        tracing::subscriber::with_default(subscriber, || {
             let fs = &vol.fs;
             fs.mkdir(
                 at_root(),
@@ -5199,7 +5383,8 @@ mod tests {
             let provider = SdkTracerProvider::builder()
                 .with_simple_exporter(exported.clone())
                 .build();
-            let telemetry = pending.install(provider).unwrap();
+            let logs = opentelemetry_sdk::logs::SdkLoggerProvider::builder().build();
+            let telemetry = pending.install(provider, logs).unwrap();
             let dir_entry = fs
                 .mkdir(at_root(), OsStr::new("plain text dir"), 0o755, 0, &caller())
                 .unwrap();
@@ -5527,7 +5712,7 @@ mod tests {
             ),
             Err(Errno::ENOATTR.raw())
         );
-        assert_eq!(read_iv_seed(&c_path(&real)), Ok(None));
+        assert_eq!(read_iv_seed(&c_path(&real), &vol.root), Ok(None));
 
         // With a seed and the attribute present, a replace works as usual.
         fs.setxattr_impl(&state, Path::new("/f"), OsStr::new("user.a"), b"1", 0, 0)

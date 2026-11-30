@@ -128,7 +128,7 @@ struct Args {
         value_parser = encfs::telemetry::parse_endpoint,
         help = help_main_otel_endpoint()
     )]
-    otel_endpoint: Option<String>,
+    otel_endpoint: Option<encfs::telemetry::Endpoint>,
 
     #[cfg(target_os = "macos")]
     #[arg(long, help = help_main_no_apple_xattr())]

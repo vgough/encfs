@@ -61,10 +61,10 @@ telemetry.endpoint_query:
   fr: "l'URL ne doit pas contenir de chaîne de requête"
   de: "die URL darf keinen Query-String enthalten"
 telemetry.exporter_failed:
-  en: "Failed to start OpenTelemetry trace export"
-  fr: "Impossible de démarrer l'export des traces OpenTelemetry"
-  de: "Export der OpenTelemetry-Ablaufverfolgungen konnte nicht gestartet werden"
+  en: "Failed to start OpenTelemetry export"
+  fr: "Impossible de démarrer l'export OpenTelemetry"
+  de: "OpenTelemetry-Export konnte nicht gestartet werden"
 telemetry.shutdown_failed:
-  en: "Failed to send the last OpenTelemetry traces: %{error}"
-  fr: "Impossible d'envoyer les dernières traces OpenTelemetry : %{error}"
-  de: "Die letzten OpenTelemetry-Ablaufverfolgungen konnten nicht gesendet werden: %{error}"
+  en: "Failed to send the last OpenTelemetry traces or logs: %{error}"
+  fr: "Impossible d'envoyer les dernières traces ou les derniers journaux OpenTelemetry : %{error}"
+  de: "Die letzten OpenTelemetry-Ablaufverfolgungen oder -Protokolle konnten nicht gesendet werden: %{error}"

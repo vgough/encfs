@@ -1915,6 +1915,145 @@ impl Collector {
     }
 }
 
+/// `-d` with `--otel-endpoint`: debug mode raises the log level but doesn't
+/// change where events go. Export starts before the mount comes up, and from
+/// then on `encfs` and typed-fuse events (the DEBUG ones included) are sent
+/// to the collector's logs endpoint instead of stderr, but for warnings and
+/// errors. Other crates' events, such as the exporter's own at DEBUG, still
+/// reach stderr.
+#[cfg(feature = "telemetry")]
+#[test]
+#[ignore]
+fn live_debug_mount_sends_logs_to_otel_endpoint_not_stderr() -> Result<()> {
+    require_live();
+    if !live_enabled() {
+        return Ok(());
+    }
+    live::ensure_live_ready()?;
+    let _lock = live::live_lock();
+
+    let collector = Collector::start()?;
+    let cfg = load_live_config(live::LiveConfigKind::Standard)?;
+    let backing_root = live::init_backing_root(&cfg)?;
+    let mount_point = unique_temp_dir("encfs_live_otel_logs")?;
+    let log = backing_root.with_extension("stderr");
+
+    let mut encfs = Command::new(env!("CARGO_BIN_EXE_encfs"))
+        .arg("-d")
+        .arg("-S")
+        .arg("--otel-endpoint")
+        .arg(format!("http://{}", collector.addr))
+        .arg(&backing_root)
+        .arg(&mount_point)
+        .env_remove("RUST_LOG")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&log)?)
+        .spawn()
+        .context("failed to spawn encfs")?;
+    encfs
+        .stdin
+        .take()
+        .context("no stdin")?
+        .write_all(format!("{}\n", cfg.password).as_bytes())?;
+
+    let result = (|| -> Result<()> {
+        let start = std::time::Instant::now();
+        while !live::mountinfo_has_mount(&mount_point)? {
+            anyhow::ensure!(
+                encfs.try_wait()?.is_none(),
+                "encfs exited: {}",
+                fs::read_to_string(&log).unwrap_or_default()
+            );
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "mount did not become ready"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        let at_mount = fs::read_to_string(&log)?;
+        fs::write(mount_point.join("logged plaintext.txt"), b"logged")?;
+        assert_eq!(
+            read_all(&mount_point.join("logged plaintext.txt"))?,
+            b"logged"
+        );
+        live::unmount(&mount_point)?;
+
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = encfs.try_wait()? {
+                break status;
+            }
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(15),
+                "encfs did not exit after unmount"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        let at_exit = fs::read_to_string(&log)?;
+        anyhow::ensure!(status.success(), "encfs failed ({status}): {at_exit}");
+        // Before export started, stderr had the startup events, at DEBUG.
+        assert!(at_mount.contains("DEBUG"), "{at_mount}");
+        // The filesystem operations' events and spans went elsewhere.
+        let added = at_exit
+            .strip_prefix(at_mount.as_str())
+            .context("stderr was rewritten")?;
+        let exported: Vec<_> = added
+            .lines()
+            .filter(|line| {
+                let level = line.split_whitespace().nth(1).unwrap_or_default();
+                !matches!(level, "WARN" | "ERROR")
+                    && (line.contains(" encfs:") || line.contains(" typed_fuse"))
+            })
+            .collect();
+        assert!(
+            exported.is_empty(),
+            "logged to stderr while exporting: {exported:#?}"
+        );
+        assert!(!added.contains("logged plaintext"), "{added}");
+
+        let requests = collector.requests.lock().unwrap();
+        let bodies = |path: &str| -> Vec<&[u8]> {
+            let request = format!("POST {path} ");
+            requests
+                .iter()
+                .filter(|(line, _)| line.starts_with(&request))
+                .map(|(_, body)| body.as_slice())
+                .collect()
+        };
+        let has = |bodies: &[&[u8]], needle: &[u8]| {
+            bodies
+                .iter()
+                .any(|body| body.windows(needle.len()).any(|w| w == needle))
+        };
+        let (logs, traces) = (bodies("/v1/logs"), bodies("/v1/traces"));
+        assert!(
+            logs.iter().any(|body| !body.is_empty()),
+            "no logs reached the collector: {:?}",
+            requests
+                .iter()
+                .map(|(line, body)| (line.clone(), body.len()))
+                .collect::<Vec<_>>()
+        );
+        // DEBUG events, such as the lookup that found no file to replace.
+        assert!(has(&logs, b"DEBUG"), "no DEBUG log records");
+        assert!(has(&traces, b"write"), "no write span");
+        for bodies in [&logs, &traces] {
+            assert!(!has(bodies, b"logged plaintext"), "plaintext name exported");
+        }
+        Ok(())
+    })();
+    if live::mountinfo_has_mount(&mount_point).unwrap_or(false) {
+        let _ = live::unmount(&mount_point);
+    }
+    let _ = encfs.kill();
+    let _ = encfs.wait();
+    let _ = fs::remove_dir_all(&mount_point);
+    let _ = fs::remove_dir_all(&backing_root);
+    let _ = fs::remove_file(&log);
+    result
+}
+
 /// `--otel-endpoint` on a daemonized mount: export starts in the daemon,
 /// after the fork that would end the exporter's threads, and the spans left
 /// at unmount are sent before the daemon exits. They name entries by backing

@@ -47,21 +47,23 @@ zeroize = { version = "1", features = ["derive"] }
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 tempfile = "3"
 
-# OTLP trace export (`encfs --otel-endpoint`), only with `--features telemetry`.
-opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
-opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "internal-logs"], optional = true }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
+# OTLP trace and log export (`encfs --otel-endpoint`), only with `--features telemetry`.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "logs"], optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs", "internal-logs"], optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
+opentelemetry-appender-tracing = { version = "0.33", default-features = false, optional = true }
 tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
 http = { version = "1", optional = true }
 
 [features]
-# Export filesystem operation traces to an OpenTelemetry collector over
-# OTLP/HTTP (`encfs --otel-endpoint <URL>`). Off by default: it adds an HTTP
+# Export filesystem operation traces and logs to an OpenTelemetry collector
+# over OTLP/HTTP (`encfs --otel-endpoint <URL>`). Off by default: it adds an HTTP
 # client and TLS stack to the binary.
 telemetry = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
     "dep:opentelemetry-otlp",
+    "dep:opentelemetry-appender-tracing",
     "dep:tracing-opentelemetry",
     "dep:http",
 ]

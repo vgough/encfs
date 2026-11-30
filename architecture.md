@@ -37,7 +37,7 @@ For command reference, testing patterns, and coding conventions, see `AGENTS.md`
 | `getrandom` | 0.4 | CSPRNG for salts/nonces |
 | `sysinfo` | 0.39.6 | Runtime info (e.g. `encfsctl speed` sizing) |
 | `tempfile` | 3 | Staged writes in reverse mode |
-| `opentelemetry` / `opentelemetry_sdk` / `opentelemetry-otlp` + `tracing-opentelemetry` | 0.33 / 0.34 | Optional (`telemetry` feature, off by default): OTLP/HTTP export of operation spans for `encfs --otel-endpoint` (reqwest blocking client, rustls) |
+| `opentelemetry` / `opentelemetry_sdk` / `opentelemetry-otlp` / `opentelemetry-appender-tracing` + `tracing-opentelemetry` | 0.33 / 0.34 | Optional (`telemetry` feature, off by default): OTLP/HTTP export of operation spans and log events for `encfs --otel-endpoint` (reqwest blocking client, rustls) |
 
 ### Infrastructure
 
@@ -59,7 +59,7 @@ encfs/
 │   ├── encfsr.rs             # Reverse-mode FUSE binary
 │   ├── lib.rs                # Library entry point, i18n init, integration tests
 │   ├── security.rs           # Process hardening (core dumps, ptrace, mlockall)
-│   ├── telemetry.rs          # `telemetry` feature only: OTLP trace export for `encfs --otel-endpoint`
+│   ├── telemetry.rs          # `telemetry` feature only: OTLP trace and log export for `encfs --otel-endpoint`
 │   ├── config.rs             # Config parsing/validation (V4/V5/V6/V7), key derivation & unwrap
 │   ├── config_binary.rs      # Binary config format parser (V4/V5)
 │   ├── config_proto.rs       # `prost`-generated V7 protobuf bindings (build-time, see build.rs)
@@ -150,12 +150,14 @@ Full rationale and byte-level detail: `docs/DESIGN.md`.
 | Variable | Purpose | Secret |
 |----------|---------|--------|
 | `ENCFS_LIVE_TESTS` | If set to 1, enables live FUSE mount tests during `cargo test`. | No |
-| `RUST_LOG` | Controls tracing output levels on stderr (e.g., `debug`). Does not affect what `--otel-endpoint` exports. | No |
-| `OTEL_EXPORTER_OTLP_TRACES_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS` | With `--otel-endpoint`: extra HTTP headers (`key=value,...`) sent to the collector, e.g. authorization. Keeps tokens off the command line. | Yes |
-| `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `OTEL_EXPORTER_OTLP_TIMEOUT` | With `--otel-endpoint`: export request timeout in milliseconds (default 10000). | No |
+| `RUST_LOG` | Controls tracing output levels on stderr (e.g., `debug`), and of the log events `--otel-endpoint` exports. Does not affect which spans it exports. | No |
+| `OTEL_EXPORTER_OTLP_HEADERS` | With `--otel-endpoint`: extra HTTP headers (`key=value,...`) sent to the collector with both traces and logs, e.g. authorization. Keeps tokens off the command line. Use this one for headers both signals need. | Yes |
+| `OTEL_EXPORTER_OTLP_TRACES_HEADERS` / `OTEL_EXPORTER_OTLP_LOGS_HEADERS` | With `--otel-endpoint`: headers for one signal only, used instead of `OTEL_EXPORTER_OTLP_HEADERS` for it. Setting only the traces one leaves log requests without it, so a collector that requires it rejects them, and those events are lost. | Yes |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` / `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT` | With `--otel-endpoint`: export request timeout in milliseconds (default 10000), for both signals or one. | No |
 | `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` | With `--otel-endpoint`: sampling (e.g. `traceidratio` and `0.1`); all operations are exported by default. | No |
 | `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` | With `--otel-endpoint`: resource attributes; the service name defaults to `encfs`. | No |
 | `OTEL_BSP_*` | With `--otel-endpoint`: batch span processor queue size, batch size and delay. | No |
+| `OTEL_BLRP_*` | With `--otel-endpoint`: batch log record processor queue size, batch size, delay and export timeout. | No |
 | `LANG` | System locale, used to initialize translations via `rust-i18n`. | No |
 | `NO_COLOR` | Disables ANSI color in `encfsctl` output when set (any value). | No |
 
@@ -210,8 +212,12 @@ Full rationale and byte-level detail: `docs/DESIGN.md`.
 ### Telemetry (`telemetry` feature)
 
 - **Build:** `cargo build --features telemetry`; off by default, since it adds an HTTP client and TLS stack.
-- **Use:** `encfs --otel-endpoint http://collector:4318 <root> <mount>`. The URL is the collector's base URL; `/v1/traces` is appended unless already present. `http` and `https` (rustls with the platform's trust store) are accepted.
-- **What is exported:** the DEBUG span each `EncFs` operation runs in (name, backing `path`/`new_path`, `req`, sizes, offsets, flags, modes, pid, timing) and the events inside it. Plaintext names, symlink targets, xattr names and file data never appear in spans, but backing names, sizes and access timing do leave the host.
-- **Lifecycle:** export starts after daemonizing (threads don't survive `fork`) and the final batch is sent when the mount ends.
+- **Use:** `encfs --otel-endpoint http://collector:4318 <root> <mount>`. The URL is the collector's base URL; traces go to `/v1/traces` and logs to `/v1/logs` under it (a URL already ending in either names the same base). `http` and `https` (rustls with the platform's trust store) are accepted.
+- **What is exported:**
+  - Traces: the DEBUG span each `EncFs` operation runs in (name, backing `path`/`new_path`, `req`, sizes, offsets, flags, modes, pid, timing) and the events inside it.
+  - Logs: the events that would otherwise go to stderr, from `encfs` and `typed_fuse` only, at the stderr level (INFO; DEBUG with `-v`/`-d`; or `RUST_LOG`). An event inside an operation's span carries that span's trace and span IDs; the span also keeps it as a span event, at any log level.
+  - Plaintext names, symlink targets, xattr names and file data never appear in either. Backing names, sizes and access timing do leave the host, and so do log messages outside operations, such as idle-lock transitions. Messages logged before export starts (the root and mount point paths among them) go only to stderr.
+- **Destination vs. level:** while export runs, exported events below WARN no longer go to stderr. Warnings and errors still do as well in the foreground (`-f`/`-d`; a daemon's stderr goes nowhere), so they aren't lost when the collector can't be reached or refuses logs, and so do the events of crates that aren't exported (such as the exporter's own), at the level `RUST_LOG` or `-v`/`-d` set, e.g. `RUST_LOG=opentelemetry_otlp=debug` to find out why export fails. `-v`/`-d` change only the level, and `-d` still keeps `encfs` in the foreground, which is how to debug export. The macOS unified log is unaffected, and keeps warnings and errors in daemon mode too.
+- **Lifecycle:** export starts after daemonizing (threads don't survive `fork`), and events go to stderr until then, so startup errors still reach the terminal. When the mount ends, the final batches are sent and stderr takes over again.
 
 <!-- Other modules from the template have been omitted as they are not relevant to this project. -->

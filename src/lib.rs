@@ -30,58 +30,153 @@ rust_i18n::i18n!("locales", fallback = "en");
 /// and logs each filesystem operation's span as it closes, with its timing.
 pub fn init_logging(verbose: bool) {
     use tracing_subscriber::util::SubscriberInitExt;
-    logging_subscriber(verbose, tracing_subscriber::layer::Identity::new()).init();
+    let identity = tracing_subscriber::layer::Identity::new();
+    logging_subscriber(&LogLevel::from_env(verbose), identity, None).init();
 }
 
-/// [`init_logging`], with a place for exporting operation spans to the
-/// OpenTelemetry collector at `endpoint` (see [`telemetry`]). Nothing is
-/// exported until [`telemetry::Pending::start`], which must come after any
-/// fork.
+/// [`init_logging`], with places for exporting operation spans and log
+/// events to the OpenTelemetry collector at `endpoint` (see [`telemetry`]).
+/// Events go to stderr until [`telemetry::Pending::start`], which must come
+/// after any fork, and to the collector instead from then on, at the same
+/// level. Warnings and errors still reach stderr too (which a daemon has
+/// pointed nowhere), and so do the events of crates whose events aren't
+/// exported.
 #[cfg(feature = "telemetry")]
-pub fn init_logging_with_telemetry(verbose: bool, endpoint: String) -> telemetry::Pending {
+pub fn init_logging_with_telemetry(
+    verbose: bool,
+    endpoint: telemetry::Endpoint,
+) -> telemetry::Pending {
     use tracing_subscriber::util::SubscriberInitExt;
-    let (exporter, pending) = telemetry::deferred_layer(endpoint);
-    logging_subscriber(verbose, exporter).init();
+    let level = LogLevel::from_env(verbose);
+    let (exporter, pending) = telemetry::deferred_layer(endpoint, &level);
+    logging_subscriber(&level, exporter, Some(pending.exporting.clone())).init();
     pending
 }
 
+/// The crates whose log events are exported with `--otel-endpoint` (see
+/// [`telemetry`]). Leaving out everything else also leaves out the
+/// exporter's own events (and those of its HTTP client), so exporting never
+/// produces more to export.
+pub(crate) const EXPORTED_LOG_TARGETS: [&str; 2] = [env!("CARGO_CRATE_NAME"), "typed_fuse"];
+
+/// Whether events from `target` are among those exported, matching targets
+/// by prefix as a `Targets` filter does.
+fn is_exported_target(target: &str) -> bool {
+    EXPORTED_LOG_TARGETS
+        .iter()
+        .any(|exported| target.starts_with(exported))
+}
+
+/// Which events are logged: those `RUST_LOG` names, or INFO and above
+/// without it, and DEBUG and above (keeping `RUST_LOG`'s target-specific
+/// directives) in verbose mode. Wherever events are sent.
+#[derive(Clone, Debug)]
+pub(crate) struct LogLevel {
+    /// `-v` or `-d`.
+    verbose: bool,
+    /// `RUST_LOG`, when set.
+    directives: Option<String>,
+}
+
+impl LogLevel {
+    /// The level `RUST_LOG` and `verbose` (`-v`/`-d`) set.
+    pub(crate) fn from_env(verbose: bool) -> Self {
+        use tracing_subscriber::filter::EnvFilter;
+        Self {
+            verbose,
+            directives: std::env::var(EnvFilter::DEFAULT_ENV).ok(),
+        }
+    }
+
+    /// The level without `RUST_LOG`, for tests, which mustn't depend on how
+    /// they are run.
+    #[cfg(all(test, feature = "telemetry"))]
+    pub(crate) fn without_env(verbose: bool) -> Self {
+        Self {
+            verbose,
+            directives: None,
+        }
+    }
+
+    /// The filter for events at this level.
+    pub(crate) fn filter(&self) -> tracing_subscriber::filter::EnvFilter {
+        use tracing_subscriber::filter::{EnvFilter, LevelFilter};
+        let filter = match &self.directives {
+            Some(directives) => EnvFilter::new(directives),
+            None => EnvFilter::default().add_directive(LevelFilter::INFO.into()),
+        };
+        if self.verbose {
+            filter.add_directive(LevelFilter::DEBUG.into())
+        } else {
+            filter
+        }
+    }
+}
+
 /// The CLI subscriber, with `first` directly on the registry, ahead of the
-/// stderr layer and (on macOS) the unified log layer.
-fn logging_subscriber<L>(verbose: bool, first: L) -> impl tracing::Subscriber + Send + Sync
+/// stderr layer and (on macOS) the unified log layer. While `exporting` is
+/// set, the events of [`EXPORTED_LOG_TARGETS`] below WARN are exported
+/// instead of going to stderr. Without it, stderr's filter is static.
+fn logging_subscriber<L>(
+    level: &LogLevel,
+    first: L,
+    exporting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> impl tracing::Subscriber + Send + Sync
 where
     L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
 {
     use std::io::IsTerminal;
-    use tracing_subscriber::filter::{EnvFilter, LevelFilter};
-    use tracing_subscriber::fmt::format::FmtSpan;
-    use tracing_subscriber::prelude::*;
-
-    let mut filter = match std::env::var(EnvFilter::DEFAULT_ENV) {
-        Ok(directives) => EnvFilter::new(directives),
-        Err(_) => EnvFilter::default().add_directive(LevelFilter::INFO.into()),
-    };
-    if verbose {
-        filter = filter.add_directive(LevelFilter::DEBUG.into());
-    }
-
-    let stderr = std::io::stderr;
     let ansi = match std::env::var("RUST_LOG_STYLE").as_deref() {
         Ok("always") => true,
         Ok("never") => false,
-        _ => stderr().is_terminal(),
+        _ => std::io::stderr().is_terminal(),
     };
+    logging_subscriber_to(level, first, exporting, std::io::stderr, ansi)
+}
+
+/// [`logging_subscriber`], writing what would go to stderr to `writer`.
+fn logging_subscriber_to<L, W>(
+    level: &LogLevel,
+    first: L,
+    exporting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    writer: W,
+    ansi: bool,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    use std::sync::atomic::Ordering;
+    use tracing_subscriber::filter::{FilterExt, dynamic_filter_fn};
+    use tracing_subscriber::fmt::format::FmtSpan;
+    use tracing_subscriber::prelude::*;
+
     // A closing span reports `time.busy` and `time.idle`. The macOS unified
     // log layer sees only events, never these, so it is unaffected.
-    let span_events = if verbose {
+    let span_events = if level.verbose {
         FmtSpan::CLOSE
     } else {
         FmtSpan::NONE
     };
+    // While exporting, stderr leaves out the events below WARN that are
+    // exported. It keeps warnings and errors, which would otherwise be lost
+    // with a collector that can't be reached or refuses them, and other
+    // crates' events (the exporter's own among them) at the usual level.
+    // Checked for every event and span, since it changes while running (a
+    // plain `filter_fn` verdict would be cached per callsite), so only
+    // where export can run: `None` lets every callsite's verdict be cached.
+    let local = exporting.map(|exporting| {
+        dynamic_filter_fn(move |metadata, _| {
+            !exporting.load(Ordering::Relaxed)
+                || *metadata.level() <= tracing::Level::WARN
+                || !is_exported_target(metadata.target())
+        })
+    });
     let stderr = tracing_subscriber::fmt::layer()
-        .with_writer(stderr)
+        .with_writer(writer)
         .with_ansi(ansi)
         .with_span_events(span_events)
-        .with_filter(filter);
+        .with_filter(level.filter().and(local));
     let subscriber = tracing_subscriber::registry().with(first).with(stderr);
     #[cfg(target_os = "macos")]
     let subscriber = subscriber.with(console_log::layer());
