@@ -54,17 +54,14 @@ pub fn init_logging_with_telemetry(
 }
 
 /// The crates whose log events are exported with `--otel-endpoint` (see
-/// [`telemetry`]). Leaving out everything else also leaves out the
-/// exporter's own events (and those of its HTTP client), so exporting never
-/// produces more to export.
-pub(crate) const EXPORTED_LOG_TARGETS: [&str; 2] = [env!("CARGO_CRATE_NAME"), "typed_fuse"];
-
-/// Whether events from `target` are among those exported, matching targets
-/// by prefix as a `Targets` filter does.
-fn is_exported_target(target: &str) -> bool {
-    EXPORTED_LOG_TARGETS
-        .iter()
-        .any(|exported| target.starts_with(exported))
+/// [`telemetry`]), at any level. Leaving out everything else also leaves out
+/// the exporter's own events (and those of its HTTP client), so exporting
+/// never produces more to export.
+fn exported_log_targets() -> tracing_subscriber::filter::Targets {
+    use tracing_subscriber::filter::LevelFilter;
+    tracing_subscriber::filter::Targets::new()
+        .with_target(env!("CARGO_CRATE_NAME"), LevelFilter::TRACE)
+        .with_target("typed_fuse", LevelFilter::TRACE)
 }
 
 /// Which events are logged: those `RUST_LOG` names, or INFO and above
@@ -115,7 +112,7 @@ impl LogLevel {
 
 /// The CLI subscriber, with `first` directly on the registry, ahead of the
 /// stderr layer and (on macOS) the unified log layer. While `exporting` is
-/// set, the events of [`EXPORTED_LOG_TARGETS`] below WARN are exported
+/// set, the events of [`exported_log_targets`] below WARN are exported
 /// instead of going to stderr. Without it, stderr's filter is static.
 fn logging_subscriber<L>(
     level: &LogLevel,
@@ -147,7 +144,7 @@ where
     W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
 {
     use std::sync::atomic::Ordering;
-    use tracing_subscriber::filter::{FilterExt, dynamic_filter_fn};
+    use tracing_subscriber::filter::{FilterExt, LevelFilter, dynamic_filter_fn};
     use tracing_subscriber::fmt::format::FmtSpan;
     use tracing_subscriber::prelude::*;
 
@@ -165,12 +162,16 @@ where
     // Checked for every event and span, since it changes while running (a
     // plain `filter_fn` verdict would be cached per callsite), so only
     // where export can run: `None` lets every callsite's verdict be cached.
+    // It never enables more than `level` does, so its hint leaves `level`'s
+    // in place.
     let local = exporting.map(|exporting| {
+        let exported = exported_log_targets();
         dynamic_filter_fn(move |metadata, _| {
             !exporting.load(Ordering::Relaxed)
                 || *metadata.level() <= tracing::Level::WARN
-                || !is_exported_target(metadata.target())
+                || !exported.would_enable(metadata.target(), metadata.level())
         })
+        .with_max_level_hint(LevelFilter::TRACE)
     });
     let stderr = tracing_subscriber::fmt::layer()
         .with_writer(writer)
@@ -224,6 +225,58 @@ pub fn mount_source_name(name: &str) -> String {
         name.replace(',', "_")
     } else {
         name.to_string()
+    }
+}
+
+/// Capture helpers shared by unit tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::{Arc, Mutex};
+
+    /// What a `fmt` subscriber writes, kept in memory: give it
+    /// `move || writer.clone()` as its writer.
+    #[derive(Clone, Default)]
+    pub(crate) struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Captured {
+        /// Everything written so far.
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A span exporter that keeps every span it is given.
+    #[cfg(feature = "telemetry")]
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct CollectedSpans(Arc<Mutex<Vec<opentelemetry_sdk::trace::SpanData>>>);
+
+    #[cfg(feature = "telemetry")]
+    impl CollectedSpans {
+        /// The spans exported so far.
+        pub(crate) fn spans(&self) -> Vec<opentelemetry_sdk::trace::SpanData> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    impl opentelemetry_sdk::trace::SpanExporter for CollectedSpans {
+        async fn export(
+            &self,
+            batch: Vec<opentelemetry_sdk::trace::SpanData>,
+        ) -> opentelemetry_sdk::error::OTelSdkResult {
+            self.0.lock().unwrap().extend(batch);
+            Ok(())
+        }
     }
 }
 

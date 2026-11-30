@@ -4,7 +4,9 @@
 //! [`EncfsConfig::children_depend_on_path`] and
 //! [`EncfsConfig::symlink_target_depends_on_path`]). Forward-mode rename
 //! and `encfsctl fsck` (ADR 0007) both build their copies here, on backing
-//! paths alone; [`Hooks`] carries what differs between them.
+//! paths alone; [`Hooks`] carries what differs between them. Errors name
+//! backing paths relative to the volume root ([`crate::fs::backing_name`]),
+//! so they can be logged or shown as they are.
 //!
 //! A copy never removes its source. Every file it writes, and every
 //! directory it builds once its entries are in place, is synced through
@@ -17,6 +19,7 @@ use crate::crypto::cipher::Cipher;
 use crate::crypto::file::reencrypt_blocks;
 use crate::crypto::file_iv::FileIv;
 use crate::diriv;
+use crate::fs::backing_name;
 use crate::symlink_target;
 use anyhow::{Context, Result, bail};
 use std::cell::RefCell;
@@ -26,7 +29,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use typed_fuse::passthrough;
 
 /// What the caller of [`Recrypt::copy_tree`] adds around the copy.
@@ -64,15 +67,25 @@ pub trait Hooks {
     fn warning(&mut self, path: &Path, error: &anyhow::Error);
 }
 
-/// Re-encrypting copies for one volume.
+/// Re-encrypting copies for the volume at `root`.
 pub struct Recrypt<'a> {
+    root: &'a Path,
     config: &'a EncfsConfig,
     cipher: &'a dyn Cipher,
 }
 
 impl<'a> Recrypt<'a> {
-    pub fn new(config: &'a EncfsConfig, cipher: &'a dyn Cipher) -> Self {
-        Self { config, cipher }
+    pub fn new(root: &'a Path, config: &'a EncfsConfig, cipher: &'a dyn Cipher) -> Self {
+        Self {
+            root,
+            config,
+            cipher,
+        }
+    }
+
+    /// How errors name the backing path `path`: relative to the root.
+    fn name(&self, path: &Path) -> PathBuf {
+        backing_name(self.root, path)
     }
 
     /// Whether moving the entry `meta` describes to a new path IV changes
@@ -168,8 +181,8 @@ impl<'a> Recrypt<'a> {
             std::os::unix::fs::symlink(OsStr::from_bytes(&target), dst)?;
             self.finish(src, dst, meta, hooks)
         } else if t.is_dir() && self.config.children_depend_on_path() {
-            create_dir(dst)?;
-            let children = sorted_entries(src)?;
+            self.create_dir(dst)?;
+            let children = sorted_entries(self.root, src)?;
             // The decodable names, wanted only once a name doesn't decode.
             let mut plain_names = None;
             for entry in &children {
@@ -242,7 +255,7 @@ impl<'a> Recrypt<'a> {
         hooks: &mut dyn Hooks,
     ) -> Option<Candidate> {
         let notes = RefCell::new(Vec::new());
-        let base = Probe::new(self.config, self.cipher, &notes).default_conflict_base(
+        let base = Probe::new(self.root, self.config, self.cipher, &notes).default_conflict_base(
             dir,
             names_iv,
             name,
@@ -280,8 +293,8 @@ impl<'a> Recrypt<'a> {
             return self.finish(src, dst, meta, hooks);
         }
         if t.is_dir() {
-            create_dir(dst)?;
-            for entry in sorted_entries(src)? {
+            self.create_dir(dst)?;
+            for entry in sorted_entries(self.root, src)? {
                 let name = entry.file_name();
                 self.copy_raw(
                     &src.join(&name),
@@ -297,12 +310,12 @@ impl<'a> Recrypt<'a> {
             // The same inode, with its attributes, mode and times.
             Ok(()) => return Ok(()),
             Err(e) if !link_unsupported(&e) => {
-                return Err(e).with_context(|| format!("linking {}", dst.display()));
+                return Err(e).with_context(|| format!("linking {}", self.name(dst).display()));
             }
             Err(_) => {}
         }
         if !t.is_file() {
-            bail!("can't copy {}", src.display());
+            bail!("can't copy {}", self.name(src).display());
         }
         let mut input = File::open(src)?;
         let output = create_file(dst)?;
@@ -320,18 +333,40 @@ impl<'a> Recrypt<'a> {
         meta: &fs::Metadata,
         hooks: &mut dyn Hooks,
     ) -> Result<()> {
-        copy_metadata(self.config, src, dst, meta)?;
+        copy_metadata(self.config, src, dst, meta)
+            .with_context(|| format!("copying metadata to {}", self.name(dst).display()))?;
         hooks.finished(meta, dst);
         Ok(())
     }
 
     /// Syncs the directory `dir` of the copy, so its entries are durable.
     fn sync_dir(&self, dir: &Path, hooks: &mut dyn Hooks) -> Result<()> {
-        let d =
-            diriv::open_dir_to_sync(dir).with_context(|| format!("opening {}", dir.display()))?;
+        let name = || self.name(dir);
+        let d = diriv::open_dir_to_sync(dir)
+            .with_context(|| format!("opening {}", name().display()))?;
         hooks
             .sync(&d)
-            .with_context(|| format!("syncing {}", dir.display()))
+            .with_context(|| format!("syncing {}", name().display()))
+    }
+
+    /// Creates the directory `dst` for a copy, private until the copy is
+    /// finished, or takes over an existing empty one (a rename may replace
+    /// it).
+    fn create_dir(&self, dst: &Path) -> Result<()> {
+        match fs::create_dir(dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(dst)?.is_dir() || fs::read_dir(dst)?.next().is_some() {
+                    return Err(from_errno(libc::ENOTEMPTY))
+                        .with_context(|| format!("{} is in the way", self.name(dst).display()));
+                }
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating {}", self.name(dst).display()));
+            }
+        }
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o700))?;
+        Ok(())
     }
 }
 
@@ -346,7 +381,7 @@ pub fn copy_metadata(
 ) -> Result<()> {
     crate::fs::copy_backing_xattrs(config, src, dst)
         .map_err(from_errno)
-        .with_context(|| format!("copying extended attributes to {}", dst.display()))?;
+        .context("copying extended attributes")?;
     if !meta.file_type().is_symlink() {
         fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
     }
@@ -387,27 +422,13 @@ pub fn create_file(dst: &Path) -> io::Result<File> {
         .open(dst)
 }
 
-/// Creates the directory `dst` for a copy, private until the copy is
-/// finished, or takes over an existing empty one (a rename may replace it).
-fn create_dir(dst: &Path) -> Result<()> {
-    match fs::create_dir(dst) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(dst)?.is_dir() || fs::read_dir(dst)?.next().is_some() {
-                return Err(from_errno(libc::ENOTEMPTY))
-                    .with_context(|| format!("{} is in the way", dst.display()));
-            }
-        }
-        Err(e) => return Err(e).with_context(|| format!("creating {}", dst.display())),
-    }
-    fs::set_permissions(dst, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-/// `fsync` of a directory, so the entries just made in it are durable.
-pub fn sync_dir(dir: &Path) -> Result<()> {
-    let d = diriv::open_dir_to_sync(dir).with_context(|| format!("opening {}", dir.display()))?;
-    diriv::sync_file(&d, false).with_context(|| format!("syncing {}", dir.display()))?;
+/// `fsync` of a directory, so the entries just made in it are durable. An
+/// error names `dir` relative to the volume `root`.
+pub fn sync_dir(root: &Path, dir: &Path) -> Result<()> {
+    let name = || backing_name(root, dir);
+    let d =
+        diriv::open_dir_to_sync(dir).with_context(|| format!("opening {}", name().display()))?;
+    diriv::sync_file(&d, false).with_context(|| format!("syncing {}", name().display()))?;
     Ok(())
 }
 
@@ -417,5 +438,30 @@ pub fn remove_entry(path: &Path) -> io::Result<()> {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Errors name backing paths relative to the volume root, so they can
+    /// be logged or shown as they are.
+    #[test]
+    fn errors_name_paths_relative_to_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let missing = root.join("a").join("missing");
+        let texts = [
+            format!("{:#}", sync_dir(root, &missing).unwrap_err()),
+            format!(
+                "{:#}",
+                sorted_entries(root, &missing).map(|_| ()).unwrap_err()
+            ),
+        ];
+        for text in texts {
+            assert!(text.contains(" /a/missing: "), "{text}");
+            assert!(!text.contains(&*root.to_string_lossy()), "{text}");
+        }
     }
 }

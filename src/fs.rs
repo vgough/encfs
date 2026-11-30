@@ -873,9 +873,9 @@ impl EncFs {
             );
             if let Err(e) = copied {
                 error!(
-                    "rename: copying {:?} failed: {}",
+                    "rename: copying {:?} failed: {:#}",
                     self.backing_name(&real_source),
-                    self.log_error(&e)
+                    e
                 );
                 // Best-effort cleanup on failure
                 let _ = recrypt::remove_entry(&real_dest);
@@ -938,6 +938,17 @@ impl EncFs {
         if let Err(e) = self.copy_entry_metadata(real_source, &dest.real_path, meta) {
             let _ = dest.unlink();
             return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Fails with `ENOENT` unless `path` still names the inode `expected` was
+    /// read from, i.e. nothing has replaced it since.
+    fn check_unchanged(&self, path: &Path, expected: &fs::Metadata) -> OpResult {
+        let meta = fs::symlink_metadata(path).map_err(io_errno)?;
+        if (meta.dev(), meta.ino()) != (expected.dev(), expected.ino()) {
+            debug!("{:?} was replaced during rename", self.backing_name(path));
+            return Err(libc::ENOENT);
         }
         Ok(())
     }
@@ -1035,10 +1046,22 @@ impl EncFs {
             }
             Err(e) => {
                 if let Some(removed) = removed {
-                    removed.restore(&self.root, real_dest);
+                    self.restore_sidecar(removed, real_dest);
                 }
                 Err(io_errno(e))
             }
+        }
+    }
+
+    /// [`RemovedSidecar::restore`] for `dir`, logging a failure.
+    fn restore_sidecar(&self, removed: RemovedSidecar, dir: &Path) {
+        if let Err(e) = removed.restore(dir) {
+            error!(
+                "Failed to restore {} in {:?}: {}",
+                diriv::SIDECAR_NAME,
+                self.backing_name(dir),
+                e
+            );
         }
     }
 
@@ -1139,7 +1162,7 @@ impl EncFs {
     }
 
     fn recrypt(&self) -> Recrypt<'_> {
-        Recrypt::new(&self.config, self.cipher.as_ref())
+        Recrypt::new(&self.root, &self.config, self.cipher.as_ref())
     }
 
     /// Copies the file `real_src` (path IV `src_iv`, described by `meta`)
@@ -1156,9 +1179,9 @@ impl EncFs {
         self.copy_file_contents_locked(real_src, dest, src_iv)
             .map_err(|e| {
                 error!(
-                    "rename: copying {:?} failed: {}",
+                    "rename: copying {:?} failed: {:#}",
                     self.backing_name(real_src),
-                    self.log_error(&e)
+                    e
                 );
                 recrypt::errno(&e)
             })?;
@@ -1256,11 +1279,7 @@ impl recrypt::Hooks for RenameHooks<'_> {
     }
 
     fn warning(&mut self, path: &Path, error: &anyhow::Error) {
-        warn!(
-            "rename: {:?}: {}",
-            self.fs.backing_name(path),
-            self.fs.log_error(error)
-        );
+        warn!("rename: {:?}: {:#}", self.fs.backing_name(path), error);
     }
 }
 
@@ -1339,23 +1358,22 @@ fn sync_xattrs(
             Err(e) => Err(e.raw()),
         }
     };
+    // Leaf names only: nothing here knows the volume root.
+    let (src_name, dst_name) = (
+        real_src.file_name().unwrap_or_default(),
+        real_dst.file_name().unwrap_or_default(),
+    );
     let skip = |name: &CStr, e: Errno| -> Result<(), libc::c_int> {
         if optional(name.to_bytes()) {
             debug!(
                 "Not carrying xattr {:?} from {:?} to {:?}: {}",
-                name,
-                real_src.file_name().unwrap_or_default(),
-                real_dst.file_name().unwrap_or_default(),
-                e
+                name, src_name, dst_name, e
             );
             Ok(())
         } else {
             warn!(
                 "Failed to carry xattr {:?} from {:?} to {:?}: {}",
-                name,
-                real_src.file_name().unwrap_or_default(),
-                real_dst.file_name().unwrap_or_default(),
-                e
+                name, src_name, dst_name, e
             );
             Err(e.raw())
         }
@@ -1581,9 +1599,9 @@ struct RemovedSidecar {
 
 impl RemovedSidecar {
     /// Re-creates the sidecar with the same bytes, so the names already in
-    /// the directory stay valid, and restores the directory's mode.
-    /// A failure is logged by path relative to the volume `root`.
-    fn restore(self, root: &Path, dir: &Path) {
+    /// the directory stay valid, and restores the directory's mode, even
+    /// if re-creating the sidecar fails.
+    fn restore(self, dir: &Path) -> std::io::Result<()> {
         // Syncing the sidecar opens the directory, which also needs read
         // access. Access granted for the removal includes it.
         let original_mode = match self.original_mode {
@@ -1593,19 +1611,16 @@ impl RemovedSidecar {
             }
             None => None,
         };
-        if let Some(bytes) = self.bytes {
-            // Best effort, as for a new entry (see `owner_for`).
-            let owner = self.owner.filter(|&owner| needs_chown(owner));
-            if let Err(e) = diriv::create_sidecar_owned(dir, &bytes, owner) {
-                error!(
-                    "Failed to restore {} in {:?}: {}",
-                    diriv::SIDECAR_NAME,
-                    backing_name(root, dir),
-                    e
-                );
+        let restored = match self.bytes {
+            Some(bytes) => {
+                // Best effort, as for a new entry (see `owner_for`).
+                let owner = self.owner.filter(|&owner| needs_chown(owner));
+                diriv::create_sidecar_owned(dir, &bytes, owner)
             }
-        }
+            None => Ok(()),
+        };
         restore_dir_mode(dir, original_mode);
+        restored
     }
 }
 
@@ -2828,7 +2843,7 @@ impl EncFs {
                 Ok(())
             }
             Err(e) => {
-                removed.restore(&self.root, real_path);
+                self.restore_sidecar(removed, real_path);
                 Err(io_errno(e))
             }
         }
@@ -3178,28 +3193,14 @@ impl EncFs {
         backing_name(&self.root, real_path)
     }
 
-    /// `error` and its causes, for a log message, with the backing paths
-    /// they name (such as [`recrypt`]'s) relative to the volume root as
-    /// [`Self::backing_name`] gives them.
-    fn log_error(&self, error: &anyhow::Error) -> String {
-        without_root(&self.root, &format!("{error:#}"))
-    }
-
-    /// How the backing path `real_path` appears in a span (see
-    /// [`Self::backing_name`]).
+    /// How the backing path `real_path` appears in a span: as
+    /// [`Self::backing_name`] names it, formatted once, since it is recorded
+    /// for every operation.
     fn trace_backing(&self, real_path: &Path) -> tracing::field::DisplayValue<String> {
-        tracing::field::display(self.backing_name(real_path).display().to_string())
-    }
-
-    /// Fails with `ENOENT` unless `path` still names the inode `expected` was
-    /// read from, i.e. nothing has replaced it since.
-    fn check_unchanged(&self, path: &Path, expected: &fs::Metadata) -> OpResult {
-        let meta = fs::symlink_metadata(path).map_err(io_errno)?;
-        if (meta.dev(), meta.ino()) != (expected.dev(), expected.ino()) {
-            debug!("{:?} was replaced during rename", self.backing_name(path));
-            return Err(libc::ENOENT);
-        }
-        Ok(())
+        tracing::field::display(match real_path.strip_prefix(&self.root) {
+            Ok(relative) => format!("/{}", relative.display()),
+            Err(_) => real_path.display().to_string(),
+        })
     }
 
     /// Records `real_path` as the current operation's `field`.
@@ -3211,44 +3212,15 @@ impl EncFs {
     }
 }
 
-/// The backing path `real_path` as logs name it: relative to the volume
-/// `root`, as `/` followed by the encrypted names under it. A path outside
-/// the root is left as it is.
-fn backing_name(root: &Path, real_path: &Path) -> PathBuf {
+/// The backing path `real_path` as logs, errors and `encfsctl` name it:
+/// relative to the volume `root`, as `/` followed by the encrypted names
+/// under it, so nothing of where the volume is shows. A path outside the
+/// root is left as it is.
+pub fn backing_name(root: &Path, real_path: &Path) -> PathBuf {
     match real_path.strip_prefix(root) {
         Ok(relative) => Path::new("/").join(relative),
         Err(_) => real_path.to_path_buf(),
     }
-}
-
-/// `text` with the paths in it under the volume `root` made relative to it,
-/// as [`backing_name`] makes them: `root` itself becomes `/`, and `root/`
-/// at the start of a longer path becomes `/`. Where the root is followed by
-/// anything else, it is a longer name that only starts the same way, and is
-/// left alone.
-fn without_root(root: &Path, text: &str) -> String {
-    let root = root.to_string_lossy();
-    let root = root.trim_end_matches('/');
-    if root.is_empty() {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(root) {
-        let after = &rest[at + root.len()..];
-        out.push_str(&rest[..at]);
-        match after.chars().next() {
-            Some('/') => {}
-            None => out.push('/'),
-            Some(c) if c.is_whitespace() || matches!(c, ':' | '"' | '\'' | ')' | ',') => {
-                out.push('/')
-            }
-            Some(_) => out.push_str(root),
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
 }
 
 impl rpc::Mount for EncFs {
@@ -4512,7 +4484,7 @@ mod tests {
                 // Exercise rollback after removing the sidecar, as a failed
                 // rmdir or replacement would do.
                 let removed = vol.fs.remove_sidecar_of_empty_dir(&real).unwrap();
-                removed.restore(&vol.fs.root, &real);
+                removed.restore(&real).unwrap();
                 assert_owner(&crate::diriv::sidecar_path(&real));
             }
         }
@@ -4906,18 +4878,6 @@ mod tests {
     /// do, so where the volume lives doesn't leave the host with them.
     #[test]
     fn logs_name_backing_paths_relative_to_the_root() {
-        #[derive(Clone, Default)]
-        struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Logged {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         let vol = DirIvVolume::new("relative_log_paths");
         let fs = &vol.fs;
         fs.create_impl(caller(), Path::new("/"), OsStr::new("f"), 0o644, 0)
@@ -4925,7 +4885,7 @@ mod tests {
         let (real, _) = fs.encrypt_path(Path::new("/f")).unwrap();
         set_raw_xattr(&real, crate::xattr_name::IV_SEED_CNAME, &[9u8; 5]);
 
-        let logged = Logged::default();
+        let logged = crate::test_support::Captured::default();
         let writer = logged.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(move || writer.clone())
@@ -4936,7 +4896,7 @@ mod tests {
             let read = fs.getxattr_impl(&state, Path::new("/f"), OsStr::new("user.a"));
             assert_eq!(read.err(), Some(libc::EIO));
         });
-        let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        let logged = logged.text();
         let relative = super::backing_name(&vol.root, &real);
         assert!(relative.starts_with("/"), "{relative:?}");
         assert!(
@@ -4947,26 +4907,6 @@ mod tests {
             !logged.contains(&*vol.root.to_string_lossy()),
             "root in {logged}"
         );
-    }
-
-    /// Paths under the root in error text are made relative to it, and
-    /// nothing else is changed.
-    #[test]
-    fn error_text_names_paths_relative_to_the_root() {
-        for root in ["/v/enc", "/v/enc/"] {
-            let root = Path::new(root);
-            for (given, expected) in [
-                ("copying /v/enc/a/b failed", "copying /a/b failed"),
-                ("syncing /v/enc", "syncing /"),
-                ("syncing /v/enc: EIO", "syncing /: EIO"),
-                ("\"/v/enc\" and /v/enc/x", "\"/\" and /x"),
-                ("/v/encx/y is elsewhere", "/v/encx/y is elsewhere"),
-                ("no paths", "no paths"),
-            ] {
-                assert_eq!(super::without_root(root, given), expected, "{root:?}");
-            }
-        }
-        assert_eq!(super::without_root(Path::new("/"), "/a/b"), "/a/b");
     }
 
     /// An inode number can come back for a new inode while a deleted one's
@@ -5342,18 +5282,7 @@ mod tests {
     #[test]
     fn operation_spans_are_exported_once_telemetry_starts() {
         use opentelemetry::Value;
-        use opentelemetry_sdk::error::OTelSdkResult;
-        use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
-        use std::sync::Mutex;
-
-        #[derive(Clone, Debug, Default)]
-        struct Collect(Arc<Mutex<Vec<SpanData>>>);
-        impl SpanExporter for Collect {
-            async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-                self.0.lock().unwrap().extend(batch);
-                Ok(())
-            }
-        }
+        use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData};
 
         const MARKER: &str = "plain text";
         let dir = Path::new("/plain text dir");
@@ -5363,7 +5292,7 @@ mod tests {
         let mut vol = DirIvVolume::new("exported");
         let root = vol.fs.root_state();
         let at_root = || PathNodeRef::new(Some(Path::new("/")), &root);
-        let exported = Collect::default();
+        let exported = crate::test_support::CollectedSpans::default();
         let endpoint = crate::telemetry::parse_endpoint("http://unused").unwrap();
         let level = crate::LogLevel::without_env(false);
         let (layer, pending) = crate::telemetry::deferred_layer(endpoint, &level);
@@ -5437,7 +5366,7 @@ mod tests {
             let (real_path, _) = vol.fs.encrypt_path(Path::new(path)).unwrap();
             format!("/{}", real_path.strip_prefix(&vol.root).unwrap().display())
         };
-        let spans = exported.0.lock().unwrap();
+        let spans = exported.spans();
         fn attribute<'a>(span: &'a SpanData, key: &str) -> Option<&'a Value> {
             span.attributes
                 .iter()

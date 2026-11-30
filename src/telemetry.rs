@@ -111,7 +111,7 @@ pub fn parse_endpoint(value: &str) -> Result<Endpoint, String> {
 /// DEBUG for this crate, which is where the operation spans are, so the
 /// events inside them are kept as span events. The log layer's filter is
 /// stderr's (see [`crate::LogLevel`]) for
-/// [`crate::EXPORTED_LOG_TARGETS`].
+/// [`crate::exported_log_targets`].
 /// The filters sit outside the reloadable layers so they are registered
 /// once, when logging is installed.
 pub(crate) fn deferred_layer(
@@ -122,12 +122,7 @@ pub(crate) fn deferred_layer(
     let spans =
         spans.with_filter(Targets::new().with_target(env!("CARGO_CRATE_NAME"), LevelFilter::DEBUG));
     let (logs, log_handle) = reload::Layer::new(None::<LogLayer>);
-    let logs =
-        logs.with_filter(level.filter().and(
-            Targets::new().with_targets(
-                crate::EXPORTED_LOG_TARGETS.map(|target| (target, LevelFilter::TRACE)),
-            ),
-        ));
+    let logs = logs.with_filter(crate::exported_log_targets().and(level.filter()));
     let pending = Pending {
         spans: span_handle,
         logs: log_handle,
@@ -152,27 +147,29 @@ impl Pending {
     /// daemonizing: it starts threads. Spans and logs are sent in batches;
     /// the returned guard sends the last ones when it is dropped.
     pub fn start(&self) -> Result<Telemetry> {
-        let spans = SpanExporter::builder()
-            .with_http()
-            .with_protocol(Protocol::HttpBinary)
-            .with_endpoint(self.endpoint.traces())
-            .build()
-            .context(t!("telemetry.exporter_failed"))?;
-        let logs = LogExporter::builder()
-            .with_http()
-            .with_protocol(Protocol::HttpBinary)
-            .with_endpoint(self.endpoint.logs())
-            .build()
-            .context(t!("telemetry.exporter_failed"))?;
-        let tracer_provider = SdkTracerProvider::builder()
-            .with_batch_exporter(spans)
-            .with_resource(resource())
-            .build();
-        let logger_provider = SdkLoggerProvider::builder()
-            .with_batch_exporter(logs)
-            .with_resource(resource())
-            .build();
-        self.install(tracer_provider, logger_provider)
+        (|| {
+            let spans = SpanExporter::builder()
+                .with_http()
+                .with_protocol(Protocol::HttpBinary)
+                .with_endpoint(self.endpoint.traces())
+                .build()?;
+            let logs = LogExporter::builder()
+                .with_http()
+                .with_protocol(Protocol::HttpBinary)
+                .with_endpoint(self.endpoint.logs())
+                .build()?;
+            let resource = resource();
+            let tracer_provider = SdkTracerProvider::builder()
+                .with_batch_exporter(spans)
+                .with_resource(resource.clone())
+                .build();
+            let logger_provider = SdkLoggerProvider::builder()
+                .with_batch_exporter(logs)
+                .with_resource(resource)
+                .build();
+            self.install(tracer_provider, logger_provider)
+        })()
+        .context(t!("telemetry.exporter_failed"))
     }
 
     /// Exports spans through `tracer_provider` and log events through
@@ -196,11 +193,8 @@ impl Pending {
         };
         // On failure, dropping `telemetry` undoes whatever was done.
         self.spans
-            .reload(Some(tracing_opentelemetry::layer().with_tracer(tracer)))
-            .context(t!("telemetry.exporter_failed"))?;
-        self.logs
-            .reload(Some(bridge))
-            .context(t!("telemetry.exporter_failed"))?;
+            .reload(Some(tracing_opentelemetry::layer().with_tracer(tracer)))?;
+        self.logs.reload(Some(bridge))?;
         // Off stderr only now that the log layer is in place, so that no
         // event goes neither there nor to the collector.
         self.exporting.store(true, Ordering::Relaxed);
@@ -226,16 +220,12 @@ impl Drop for Telemetry {
         self.exporting.store(false, Ordering::Relaxed);
         let _ = self.spans.reload(None);
         let _ = self.logs.reload(None);
-        let providers = self.providers.take();
-        let errors: Vec<_> = providers
-            .iter()
-            .flat_map(|(tracer_provider, logger_provider)| {
-                [tracer_provider.shutdown(), logger_provider.shutdown()]
-            })
-            .filter_map(Result::err)
-            .collect();
-        drop(providers);
-        for error in errors {
+        let Some((tracer_provider, logger_provider)) = self.providers.take() else {
+            return;
+        };
+        let results = [tracer_provider.shutdown(), logger_provider.shutdown()];
+        drop((tracer_provider, logger_provider));
+        for error in results.into_iter().filter_map(Result::err) {
             warn!("{}", t!("telemetry.shutdown_failed", error = error));
         }
     }
@@ -261,10 +251,11 @@ fn resource() -> Resource {
 #[cfg(test)]
 mod tests {
     use super::parse_endpoint;
+    use crate::test_support::{Captured, CollectedSpans};
     use opentelemetry::logs::AnyValue;
     use opentelemetry_sdk::error::OTelSdkResult;
     use opentelemetry_sdk::logs::{LogBatch, LogExporter, SdkLoggerProvider};
-    use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
+    use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData};
     use std::sync::{Arc, Mutex};
     use tracing::{debug, info};
 
@@ -287,28 +278,6 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Debug, Default)]
-    struct Spans(Arc<Mutex<Vec<SpanData>>>);
-    impl SpanExporter for Spans {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.0.lock().unwrap().extend(batch);
-            Ok(())
-        }
-    }
-
-    /// What the subscriber would have written to stderr.
-    #[derive(Clone, Default)]
-    struct Stderr(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Stderr {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// Logs events before, during and after export, as `encfs` does around
     /// `Pending::start`, and returns what reached stderr, the exported log
     /// records, and the exported spans.
@@ -317,7 +286,7 @@ mod tests {
         let level = crate::LogLevel::without_env(verbose);
         let (layer, pending) =
             super::deferred_layer(parse_endpoint("http://unused").unwrap(), &level);
-        let stderr = Stderr::default();
+        let stderr = Captured::default();
         let writer = stderr.clone();
         let subscriber = crate::logging_subscriber_to(
             &level,
@@ -326,7 +295,7 @@ mod tests {
             move || writer.clone(),
             false,
         );
-        let (logs, spans) = (Logs::default(), Spans::default());
+        let (logs, spans) = (Logs::default(), CollectedSpans::default());
         tracing::subscriber::with_default(subscriber, || {
             info!("info before start");
             let tracer_provider = SdkTracerProvider::builder()
@@ -346,10 +315,8 @@ mod tests {
             drop(telemetry);
             info!("info after stop");
         });
-        let stderr = String::from_utf8(stderr.0.lock().unwrap().clone()).unwrap();
         let logs = logs.0.lock().unwrap().clone();
-        let spans = spans.0.lock().unwrap().clone();
-        (stderr, logs, spans)
+        (stderr.text(), logs, spans.spans())
     }
 
     /// With `--otel-endpoint`, events go to stderr until export starts and

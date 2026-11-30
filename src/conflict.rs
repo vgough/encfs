@@ -11,6 +11,7 @@ use crate::crypto::cipher::{Cipher, check_entry_name};
 use crate::crypto::file::for_each_block;
 use crate::crypto::ssl::NameEncoding;
 use crate::diriv;
+use crate::fs::backing_name;
 use crate::symlink_target;
 use anyhow::{Context, Result, anyhow, bail};
 use std::cell::RefCell;
@@ -127,16 +128,24 @@ enum FileCheck {
 /// split into, what its contents say about each, and the names recovery
 /// would give it. Problems reading entries are noted in `notes`. Shared by
 /// [`crate::fsck::Fsck`] and [`crate::recrypt`], which keeps conflict
-/// copies inside a directory it re-encrypts recoverable.
+/// copies inside a directory it re-encrypts recoverable. Errors name
+/// entries relative to the volume `root` ([`crate::fs::backing_name`]).
 pub(crate) struct Probe<'a> {
+    root: &'a Path,
     config: &'a EncfsConfig,
     cipher: &'a dyn Cipher,
     notes: &'a Notes,
 }
 
 impl<'a> Probe<'a> {
-    pub(crate) fn new(config: &'a EncfsConfig, cipher: &'a dyn Cipher, notes: &'a Notes) -> Self {
+    pub(crate) fn new(
+        root: &'a Path,
+        config: &'a EncfsConfig,
+        cipher: &'a dyn Cipher,
+        notes: &'a Notes,
+    ) -> Self {
         Self {
+            root,
             config,
             cipher,
             notes,
@@ -171,7 +180,7 @@ impl<'a> Probe<'a> {
         let Some(i) = default_candidate(&candidates) else {
             bail!(
                 "{} could be a conflict copy of {} different names",
-                dir.join(name).display(),
+                backing_name(self.root, &dir.join(name)).display(),
                 candidates.len()
             );
         };
@@ -282,7 +291,7 @@ impl<'a> Probe<'a> {
                 if !self.config.children_depend_on_path() {
                     return Some(Confidence::Probable);
                 }
-                let children = match sorted_entries(path) {
+                let children = match sorted_entries(self.root, path) {
                     Ok(children) => children,
                     Err(e) => return unreadable(e),
                 };
@@ -461,10 +470,11 @@ fn recovery_name(plain: &[u8], label: &str, number: u32) -> Vec<u8> {
     name
 }
 
-/// Directory entries, sorted by name so runs are repeatable.
-pub(crate) fn sorted_entries(dir: &Path) -> Result<Vec<fs::DirEntry>> {
+/// Directory entries, sorted by name so runs are repeatable. An error names
+/// `dir` relative to the volume `root`.
+pub(crate) fn sorted_entries(root: &Path, dir: &Path) -> Result<Vec<fs::DirEntry>> {
     let mut out = fs::read_dir(dir)
-        .with_context(|| format!("reading {}", dir.display()))?
+        .with_context(|| format!("reading {}", backing_name(root, dir).display()))?
         .collect::<io::Result<Vec<_>>>()?;
     out.sort_by_cached_key(fs::DirEntry::file_name);
     Ok(out)

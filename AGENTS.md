@@ -366,10 +366,12 @@ The `EncfsConfig::validate()` method (`src/config.rs`) enforces:
 - `-d` flag sets debug + foreground mode
 - Logs and spans name entries by backing (encrypted) path only. Never log a
   plaintext name, path, symlink target, xattr name or value, or file data;
-  `encfsctl decode` recovers names when needed. In `EncFs`, name a backing
-  path relative to the volume root (`EncFs::backing_name`, as spans do),
-  and pass error chains that may hold backing paths, such as `recrypt`'s,
-  through `EncFs::log_error`; never log `real_path` or `self.root` as is.
+  `encfsctl decode` recovers names when needed. Name a backing path
+  relative to the volume root (`fs::backing_name`, as spans do; in
+  `EncFs`, `EncFs::backing_name`), in log messages and in error text alike:
+  `Recrypt`, conflict `Probe` and `Fsck` take the root for that, so their
+  error chains can be logged as they are. Never log `real_path` or
+  `self.root` as is.
 - Every `PathFilesystem` operation in `EncFs` runs in a
   `#[instrument(level = "debug", skip_all, fields(...), err(level = "debug"))]`
   span. Path-based operations declare `path = Empty` (and `new_path` for

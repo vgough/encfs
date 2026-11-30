@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use encfs::config::EncfsConfig;
+use encfs::fs::backing_name;
 use encfs::fsck::{
     Action, Candidate, Class, Confidence, ConfigCopyStatus, DEFAULT_OLDER_THAN, Finding, Fsck,
     Handler, Outcome,
@@ -199,10 +200,8 @@ fn format_age(age: Option<Duration>) -> String {
 
 impl CliHandler {
     fn describe(&self, f: &Finding) {
-        let path = f.path();
-        let shown = path.strip_prefix(&self.root).unwrap_or(&path);
         println!();
-        println!("{}", shown.display());
+        println!("{}", backing_name(&self.root, &f.path()).display());
         println!(
             "    {}",
             t!("ctl.fsck_in_dir", path = f.plain_dir.display())
@@ -418,17 +417,19 @@ impl Handler for CliHandler {
     }
 
     fn warning(&mut self, path: &Path, error: &anyhow::Error) {
-        print_warning(path, error);
+        print_warning(&self.root, path, error);
     }
 }
 
-/// Reports a path the scan couldn't check (also used by `showcruft`).
-pub fn print_warning(path: &Path, error: &anyhow::Error) {
+/// Reports a path the scan of the volume at `root` couldn't check (also
+/// used by `showcruft`), named relative to `root` as the error names any
+/// path in it.
+pub fn print_warning(root: &Path, path: &Path, error: &anyhow::Error) {
     eprintln!(
         "{}",
         t!(
             "ctl.fsck_warning",
-            path = path.display(),
+            path = backing_name(root, path).display(),
             error = format!("{error:#}")
         )
     );
