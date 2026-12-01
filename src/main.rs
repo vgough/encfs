@@ -68,6 +68,10 @@ fn help_main_otel_endpoint() -> String {
     t!("help.encfs.otel_endpoint").to_string()
 }
 
+fn help_main_trace() -> String {
+    t!("help.encfs.trace").to_string()
+}
+
 #[cfg(target_os = "macos")]
 fn help_main_no_apple_xattr() -> String {
     t!("help.encfs.no_apple_xattr").to_string()
@@ -99,6 +103,9 @@ struct Args {
 
     #[arg(short, help = help_main_debug())]
     debug: bool,
+
+    #[arg(long, help = help_main_trace())]
+    trace: bool,
 
     #[arg(short = 's', help = help_main_single_thread())]
     single_thread: bool,
@@ -171,14 +178,16 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "telemetry")]
     let telemetry = match args.otel_endpoint.clone() {
-        Some(endpoint) => Some(encfs::init_logging_with_telemetry(verbose, endpoint)),
+        Some(endpoint) => Some(encfs::init_logging_with_telemetry(
+            verbose, args.trace, endpoint,
+        )),
         None => {
-            encfs::init_logging(verbose);
+            encfs::init_logging(verbose, args.trace);
             None
         }
     };
     #[cfg(not(feature = "telemetry"))]
-    encfs::init_logging(verbose);
+    encfs::init_logging(verbose, args.trace);
 
     info!(
         "{}",

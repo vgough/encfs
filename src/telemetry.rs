@@ -119,8 +119,12 @@ pub(crate) fn deferred_layer(
     level: &crate::LogLevel,
 ) -> (impl Layer<Registry> + Send + Sync, Pending) {
     let (spans, span_handle) = reload::Layer::new(None::<SpanLayer>);
-    let spans =
-        spans.with_filter(Targets::new().with_target(env!("CARGO_CRATE_NAME"), LevelFilter::DEBUG));
+    let span_level = if level.trace {
+        LevelFilter::TRACE
+    } else {
+        LevelFilter::DEBUG
+    };
+    let spans = spans.with_filter(Targets::new().with_target(env!("CARGO_CRATE_NAME"), span_level));
     let (logs, log_handle) = reload::Layer::new(None::<LogLayer>);
     let logs = logs.with_filter(crate::exported_log_targets().and(level.filter()));
     let pending = Pending {

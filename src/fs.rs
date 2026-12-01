@@ -5172,6 +5172,94 @@ mod tests {
         }),
     ];
 
+    /// With `--trace --otel-endpoint`, the TRACE spans of the helpers an
+    /// operation calls are exported as children of its DEBUG span, so a
+    /// trace shows where the operation spent its time.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn trace_exports_helper_spans_under_operation_spans() {
+        use crate::test_support::{Captured, CollectedSpans};
+        use opentelemetry_sdk::logs::SdkLoggerProvider;
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+
+        let mut level = crate::LogLevel::without_env(true);
+        level.trace = true;
+        let endpoint = crate::telemetry::parse_endpoint("http://unused").unwrap();
+        let (layer, pending) = crate::telemetry::deferred_layer(endpoint, &level);
+        let stderr = Captured::default();
+        let writer = stderr.clone();
+        let subscriber = crate::logging_subscriber_to(
+            &level,
+            layer,
+            Some(pending.exporting.clone()),
+            move || writer.clone(),
+            false,
+        );
+        let spans = CollectedSpans::default();
+        let data = vec![7u8; 10_000];
+
+        let mut vol = DirIvVolume::new("trace-export");
+        let root = vol.fs.root_state();
+        let at_root = || PathNodeRef::new(Some(Path::new("/")), &root);
+        tracing::subscriber::with_default(subscriber, || {
+            let tracer_provider = SdkTracerProvider::builder()
+                .with_simple_exporter(spans.clone())
+                .build();
+            let telemetry = pending
+                .install(tracer_provider, SdkLoggerProvider::builder().build())
+                .unwrap();
+            let fs = &vol.fs;
+            let flags = libc::O_CREAT | libc::O_RDWR;
+            let (entry, opened) = fs
+                .create(at_root(), OsStr::new("file"), 0o644, 0, flags, &caller())
+                .unwrap();
+            let at_file = || PathNodeRef::new(Some(Path::new("/file")), &entry.state);
+            fs.write(at_file(), &opened.handle, &data, 0, &caller())
+                .unwrap();
+            let read = fs
+                .read(at_file(), &opened.handle, 0, data.len(), &caller())
+                .unwrap();
+            assert_eq!(&*read, &data[..]);
+            drop(read);
+            fs.release(at_file(), opened.handle, &caller()).unwrap();
+            drop(telemetry);
+        });
+
+        let spans = spans.spans();
+        let op = |name: &str| {
+            spans
+                .iter()
+                .find(|span| span.name == name)
+                .unwrap_or_else(|| panic!("no {name} span in {spans:#?}"))
+        };
+        // Every span below `op`, by name.
+        let descendants = |op: &opentelemetry_sdk::trace::SpanData| {
+            let mut ids = vec![op.span_context.span_id()];
+            let mut names = Vec::new();
+            while let Some(parent) = ids.pop() {
+                for child in spans.iter().filter(|s| s.parent_span_id == parent) {
+                    assert_eq!(child.span_context.trace_id(), op.span_context.trace_id());
+                    ids.push(child.span_context.span_id());
+                    names.push(child.name.to_string());
+                }
+            }
+            names
+        };
+        let created = descendants(op("create"));
+        assert!(
+            created.iter().any(|n| n == "encrypt_filename"),
+            "{created:?}"
+        );
+        let written = descendants(op("write"));
+        for name in ["write_at", "encrypt_block", "encrypt_aes_gcm_siv_block"] {
+            assert!(written.iter().any(|n| n == name), "{name}: {written:?}");
+        }
+        let read = descendants(op("read"));
+        for name in ["read_at", "decrypt_block", "decrypt_aes_gcm_siv_block"] {
+            assert!(read.iter().any(|n| n == name), "{name}: {read:?}");
+        }
+    }
+
     /// Each operation runs in a DEBUG span that names what it acts on by
     /// backing path alone, recorded once it is resolved: no plaintext name,
     /// symlink target, or file data reaches a span or event. An error is

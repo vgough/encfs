@@ -28,10 +28,11 @@ rust_i18n::i18n!("locales", fallback = "en");
 /// send warnings, errors, and idle-lock transitions to the unified log.
 /// Verbose mode sets the stderr level to DEBUG and retains target-specific directives,
 /// and logs each filesystem operation's span as it closes, with its timing.
-pub fn init_logging(verbose: bool) {
+/// Trace mode (`--trace`) additionally enables TRACE-level spans and events.
+pub fn init_logging(verbose: bool, trace: bool) {
     use tracing_subscriber::util::SubscriberInitExt;
     let identity = tracing_subscriber::layer::Identity::new();
-    logging_subscriber(&LogLevel::from_env(verbose), identity, None).init();
+    logging_subscriber(&LogLevel::from_env(verbose, trace), identity, None).init();
 }
 
 /// [`init_logging`], with places for exporting operation spans and log
@@ -44,10 +45,11 @@ pub fn init_logging(verbose: bool) {
 #[cfg(feature = "telemetry")]
 pub fn init_logging_with_telemetry(
     verbose: bool,
+    trace: bool,
     endpoint: telemetry::Endpoint,
 ) -> telemetry::Pending {
     use tracing_subscriber::util::SubscriberInitExt;
-    let level = LogLevel::from_env(verbose);
+    let level = LogLevel::from_env(verbose, trace);
     let (exporter, pending) = telemetry::deferred_layer(endpoint, &level);
     logging_subscriber(&level, exporter, Some(pending.exporting.clone())).init();
     pending
@@ -71,26 +73,30 @@ fn exported_log_targets() -> tracing_subscriber::filter::Targets {
 pub(crate) struct LogLevel {
     /// `-v` or `-d`.
     verbose: bool,
+    /// `--trace`.
+    trace: bool,
     /// `RUST_LOG`, when set.
     directives: Option<String>,
 }
 
 impl LogLevel {
-    /// The level `RUST_LOG` and `verbose` (`-v`/`-d`) set.
-    pub(crate) fn from_env(verbose: bool) -> Self {
+    /// The level `RUST_LOG`, `verbose` (`-v`/`-d`), and `trace` (`--trace`) set.
+    pub(crate) fn from_env(verbose: bool, trace: bool) -> Self {
         use tracing_subscriber::filter::EnvFilter;
         Self {
             verbose,
+            trace,
             directives: std::env::var(EnvFilter::DEFAULT_ENV).ok(),
         }
     }
 
     /// The level without `RUST_LOG`, for tests, which mustn't depend on how
     /// they are run.
-    #[cfg(all(test, feature = "telemetry"))]
+    #[cfg(test)]
     pub(crate) fn without_env(verbose: bool) -> Self {
         Self {
             verbose,
+            trace: false,
             directives: None,
         }
     }
@@ -102,7 +108,9 @@ impl LogLevel {
             Some(directives) => EnvFilter::new(directives),
             None => EnvFilter::default().add_directive(LevelFilter::INFO.into()),
         };
-        if self.verbose {
+        if self.trace {
+            filter.add_directive(LevelFilter::TRACE.into())
+        } else if self.verbose {
             filter.add_directive(LevelFilter::DEBUG.into())
         } else {
             filter
@@ -150,7 +158,7 @@ where
 
     // A closing span reports `time.busy` and `time.idle`. The macOS unified
     // log layer sees only events, never these, so it is unaffected.
-    let span_events = if level.verbose {
+    let span_events = if level.verbose || level.trace {
         FmtSpan::CLOSE
     } else {
         FmtSpan::NONE
@@ -449,5 +457,61 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn trace_flag_enables_trace_spans_and_events() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        #[tracing::instrument(level = "trace", skip_all)]
+        fn traced_helper() {
+            tracing::trace!("inside traced helper");
+        }
+
+        let run = |trace: bool| {
+            let mut level = crate::LogLevel::without_env(false);
+            level.trace = trace;
+            let buf = BufWriter::default();
+            let subscriber = crate::logging_subscriber_to(
+                &level,
+                tracing_subscriber::layer::Identity::new(),
+                None,
+                buf.clone(),
+                false,
+            );
+            tracing::subscriber::with_default(subscriber, traced_helper);
+            String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+        };
+
+        let without_trace = run(false);
+        assert!(
+            !without_trace.contains("traced_helper")
+                && !without_trace.contains("inside traced helper"),
+            "unexpected trace output when disabled: {without_trace}"
+        );
+
+        let with_trace = run(true);
+        assert!(
+            with_trace.contains("traced_helper") && with_trace.contains("inside traced helper"),
+            "missing trace output when enabled: {with_trace}"
+        );
     }
 }

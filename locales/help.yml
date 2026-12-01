@@ -15,6 +15,10 @@ help.encfs.debug:
   en: "Enable debug mode (implies -v and -f)"
   fr: "Activer le mode débogage (implique -v et -f)"
   de: "Debug-Modus aktivieren (impliziert -v und -f)"
+help.encfs.trace:
+  en: "Enable trace-level instrumentation for internal EncFS operations (implies verbose span logging)"
+  fr: "Activer l'instrumentation de niveau trace pour les opérations internes d'EncFS (implique la journalisation verbeuse des spans)"
+  de: "Trace-Level-Instrumentierung für interne EncFS-Operationen aktivieren (impliziert ausführliche Span-Protokollierung)"
 help.encfs.single_thread:
   en: "Single threaded mode"
   fr: "Mode mono-thread"
