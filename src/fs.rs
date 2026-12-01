@@ -147,6 +147,7 @@ impl FileStates {
     /// Failing to stat an already-open fd is reported rather than papered over:
     /// a fallback key would silently stop two handles on the same inode from
     /// serializing, which is exactly the bug this table exists to prevent.
+    #[instrument(level = "trace", skip_all)]
     fn get(&self, file: &File) -> Result<Arc<FileState>, libc::c_int> {
         let metadata = file.metadata().map_err(|e| {
             error!("stat of open backing file failed: {}", e);
@@ -158,12 +159,14 @@ impl FileStates {
     /// Forgets the state for `key`, whose inode is gone, so a new inode that
     /// is given the same number gets a state of its own. Nodes holding the
     /// old state keep it.
+    #[instrument(level = "trace", skip_all)]
     fn detach(&self, key: FileKey) {
         let mut table = self.table.lock().unwrap_or_else(|p| p.into_inner());
         table.entries.remove(&key);
     }
 
     /// Drops the cached xattr IV of the live state for `key`, if any.
+    #[instrument(level = "trace", skip_all)]
     fn forget_xattr_iv(&self, key: FileKey) {
         let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = table.entries.get(&key).and_then(Weak::upgrade) {
@@ -171,6 +174,7 @@ impl FileStates {
         }
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn get_by_key(&self, key: FileKey) -> Arc<FileState> {
         let mut table = self.table.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = table.entries.get(&key).and_then(Weak::upgrade) {
@@ -194,6 +198,7 @@ impl FileStates {
 /// pair (a rename back) cannot deadlock against this one. When both names
 /// resolve to the same inode there is only one lock to take and the returned
 /// source guard is `None` — the destination guard covers both.
+#[instrument(level = "trace", skip_all)]
 fn lock_source_and_dest<'a>(
     src: &'a FileState,
     dest: &'a FileState,
@@ -257,6 +262,7 @@ struct NewEntry {
 
 impl NewEntry {
     /// An entry addressed by its full backing path.
+    #[instrument(level = "trace", skip_all)]
     fn from_path(real_path: PathBuf, iv: u64) -> Result<Self, libc::c_int> {
         let name = c_path(&real_path).map_err(|e| e.raw())?;
         Ok(Self {
@@ -274,6 +280,7 @@ impl NewEntry {
     }
 
     /// openat(2), always close-on-exec.
+    #[instrument(level = "trace", skip_all)]
     fn open(&self, flags: libc::c_int, mode: u32) -> Result<File, libc::c_int> {
         let fd = unsafe {
             libc::openat(
@@ -290,6 +297,7 @@ impl NewEntry {
     }
 
     /// Creates a FIFO, device, or socket node.
+    #[instrument(level = "trace", skip_all)]
     fn mknod(&self, mode: u32, rdev: u32) -> OpResult {
         let mode_t = mode as libc::mode_t;
         let kind = mode_t & libc::S_IFMT;
@@ -310,12 +318,14 @@ impl NewEntry {
     }
 
     /// Creates the entry as a symlink to `target`, an arbitrary byte string.
+    #[instrument(level = "trace", skip_all)]
     fn symlink(&self, target: &OsStr) -> OpResult {
         let target = CString::new(target.as_bytes()).map_err(|_| libc::EINVAL)?;
         check(unsafe { libc::symlinkat(target.as_ptr(), self.dirfd(), self.name.as_ptr()) })
     }
 
     /// Creates the entry as a hard link to `real_source`.
+    #[instrument(level = "trace", skip_all)]
     fn link_from(&self, real_source: &Path) -> OpResult {
         let source = c_path(real_source).map_err(|e| e.raw())?;
         check(unsafe {
@@ -330,6 +340,7 @@ impl NewEntry {
     }
 
     /// Moves `real_source` to the entry, replacing it as rename(2) does.
+    #[instrument(level = "trace", skip_all)]
     fn rename_from(&self, real_source: &Path) -> OpResult {
         let source = c_path(real_source).map_err(|e| e.raw())?;
         check(unsafe {
@@ -343,12 +354,14 @@ impl NewEntry {
     }
 
     /// Removes the entry, if it is not a directory.
+    #[instrument(level = "trace", skip_all)]
     fn unlink(&self) -> OpResult {
         check(unsafe { libc::unlinkat(self.dirfd(), self.name.as_ptr(), 0) })
     }
 
     /// Gives the entry the owner [`owner_for`] says it needs, ignoring
     /// `EPERM`.
+    #[instrument(level = "trace", skip_all)]
     fn set_ownership(&self, caller: &Request) -> OpResult {
         let Some((uid, gid)) = owner_for(caller) else {
             return Ok(());
@@ -391,6 +404,7 @@ fn io_errno(e: std::io::Error) -> libc::c_int {
 
 /// The identity of what `name` relative to `dirfd` is, not following a
 /// symlink, and its permission bits.
+#[instrument(level = "trace", skip_all)]
 fn stat_at(dirfd: RawFd, name: &CStr) -> Result<(diriv::DirId, u32), libc::c_int> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `name` is a valid C string and `st` is written before use.
@@ -429,6 +443,7 @@ fn check(ret: libc::c_int) -> OpResult {
 /// link, whose target is ciphertext or, in reverse mode, a plaintext file.
 /// Linux can't give a symlink a mode, so it gets `EOPNOTSUPP` there, as
 /// `fchmodat(AT_SYMLINK_NOFOLLOW)` returns.
+#[instrument(level = "trace", skip_all)]
 pub(crate) fn chmod_nofollow(path: &Path, mode: u32) -> OpResult {
     let c_path = c_path(path).map_err(|e| e.raw())?;
     #[cfg(target_os = "linux")]
@@ -453,6 +468,7 @@ pub(crate) fn chmod_nofollow(path: &Path, mode: u32) -> OpResult {
 /// Opens a backing directory to pin it for `*at` calls. Asks only for search
 /// access where the platform allows, so a directory without read permission
 /// can still be written into.
+#[instrument(level = "trace", skip_all)]
 fn open_dir(dir: &Path) -> Result<File, libc::c_int> {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     const PIN: libc::c_int = libc::O_PATH;
@@ -573,6 +589,7 @@ impl EncFs {
         self
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn ensure_writable(&self) -> OpResult {
         if self.read_only {
             Err(libc::EROFS)
@@ -589,6 +606,7 @@ impl EncFs {
     /// parent's sidecar IV in directory IV mode.
     /// Returns the full encrypted path and the path IV of the final component
     /// (its entry IV in directory IV mode; 0 for the root).
+    #[instrument(level = "trace", skip_all)]
     pub fn encrypt_path(&self, path: &Path) -> Result<(PathBuf, u64), libc::c_int> {
         let mut encrypted_path = PathBuf::new();
         let mut iv = 0u64;
@@ -623,6 +641,7 @@ impl EncFs {
     /// Used primarily for testing/verification and potential future features
     /// (e.g. reverse mode or tools), as the FUSE filesystem mostly maps
     /// plaintext requests to encrypted paths via `encrypt_path`.
+    #[instrument(level = "trace", skip_all)]
     pub fn decrypt_path(&self, encrypted_path: &Path) -> Result<(PathBuf, u64), libc::c_int> {
         let mut decrypted_path = PathBuf::new();
         let mut backing_dir = self.root.clone();
@@ -652,6 +671,7 @@ impl EncFs {
 
     /// The IVs of a backing directory's sidecar (directory IV mode), from the
     /// cache when its sidecar is unchanged.
+    #[instrument(level = "trace", skip_all)]
     fn dir_ivs(&self, backing_dir: &Path) -> Result<DirIvs, libc::c_int> {
         if let Some(cached) = self.diriv_cache.get(backing_dir) {
             return Ok(cached.ivs);
@@ -662,6 +682,7 @@ impl EncFs {
 
     /// As [`EncFs::dir_ivs`], with the directory's identity, for callers
     /// already holding the sidecar lock (for read or write).
+    #[instrument(level = "trace", skip_all)]
     fn dir_ivs_locked(&self, backing_dir: &Path) -> Result<CachedDir, libc::c_int> {
         if let Some(cached) = self.diriv_cache.get(backing_dir) {
             return Ok(cached);
@@ -693,6 +714,7 @@ impl EncFs {
     /// opened (or the replacement is mid-way), so names encrypted for one
     /// would be unreadable in the other. The entry is dropped so that a retry
     /// reloads it.
+    #[instrument(level = "trace", skip_all)]
     fn pinned_dir_ivs(&self, backing_dir: &Path, dir: &File) -> Result<DirIvs, libc::c_int> {
         let meta = dir
             .metadata()
@@ -720,6 +742,7 @@ impl EncFs {
     /// renamed into place. In directory IV mode the parent is opened first
     /// and its name IV bound to it, so the entry can only be created in the
     /// directory its name was encrypted for. See [`NewEntry`].
+    #[instrument(level = "trace", skip_all)]
     fn new_entry(&self, path: &Path) -> Result<NewEntry, libc::c_int> {
         if !self.config.directory_iv {
             let (real_path, iv) = self.encrypt_path(path)?;
@@ -764,6 +787,7 @@ impl EncFs {
     /// The backing path of `name` inside the backing directory `real_parent`
     /// (directory IV mode). The caller holds the sidecar write lock, which
     /// keeps `real_parent` that directory until the lock is released.
+    #[instrument(level = "trace", skip_all)]
     fn encrypt_name_in(&self, real_parent: &Path, name: &OsStr) -> Result<PathBuf, libc::c_int> {
         let cached = self.dir_ivs_locked(real_parent)?;
         let (encrypted_name, _) = self
@@ -778,6 +802,7 @@ impl EncFs {
 
     /// The IV for the names inside `backing_dir`, whose own path IV is
     /// `path_iv`. See [`diriv::names_iv`]; this is the cached form.
+    #[instrument(level = "trace", skip_all)]
     fn names_iv(&self, backing_dir: &Path, path_iv: u64) -> Result<u64, libc::c_int> {
         if self.config.directory_iv {
             Ok(self.dir_ivs(backing_dir)?.name_iv)
@@ -911,6 +936,7 @@ impl EncFs {
     /// re-encrypted from the source path IV to the destination's and its
     /// encrypted xattrs carried over. Replaces any existing destination, as
     /// rename(2) would. The source is left in place.
+    #[instrument(level = "trace", skip_all)]
     fn recreate_symlink(
         &self,
         real_source: &Path,
@@ -944,6 +970,7 @@ impl EncFs {
 
     /// Fails with `ENOENT` unless `path` still names the inode `expected` was
     /// read from, i.e. nothing has replaced it since.
+    #[instrument(level = "trace", skip_all)]
     fn check_unchanged(&self, path: &Path, expected: &fs::Metadata) -> OpResult {
         let meta = fs::symlink_metadata(path).map_err(io_errno)?;
         if (meta.dev(), meta.ino()) != (expected.dev(), expected.ino()) {
@@ -1054,6 +1081,7 @@ impl EncFs {
     }
 
     /// [`RemovedSidecar::restore`] for `dir`, logging a failure.
+    #[instrument(level = "trace", skip_all)]
     fn restore_sidecar(&self, removed: RemovedSidecar, dir: &Path) {
         if let Err(e) = removed.restore(dir) {
             error!(
@@ -1071,6 +1099,7 @@ impl EncFs {
     ///
     /// Directories a crashed mkdir left under a staging name (see
     /// [`diriv::staging_name`]) don't count, and are removed with it.
+    #[instrument(level = "trace", skip_all)]
     fn remove_sidecar_of_empty_dir(&self, dir: &Path) -> Result<RemovedSidecar, libc::c_int> {
         let mut staged = Vec::new();
         {
@@ -1153,6 +1182,7 @@ impl EncFs {
     /// and the backing filesystem may give its number to a new inode, which
     /// must not share that state. A file with other hard links still exists
     /// under them and keeps its entry.
+    #[instrument(level = "trace", skip_all)]
     fn forget_removed_inodes(&self, inodes: &[RemovedInode]) {
         for inode in inodes {
             if inode.is_dir || inode.nlink <= 1 {
@@ -1169,6 +1199,7 @@ impl EncFs {
     /// over `dest`, its contents re-encrypted for the destination's path IV
     /// (see [`Recrypt::copy_file_contents`]) and written back, with its
     /// attributes, mode and timestamps. The source is left in place.
+    #[instrument(level = "trace", skip_all)]
     fn copy_file_with_header_rewrite(
         &self,
         real_src: &Path,
@@ -1192,6 +1223,7 @@ impl EncFs {
     /// source's attributes, mode and times ([`recrypt::copy_metadata`]),
     /// and drops any xattr IV cached for its inode (see
     /// [`EncFs::forget_xattr_iv_of`]).
+    #[instrument(level = "trace", skip_all)]
     fn copy_entry_metadata(
         &self,
         real_src: &Path,
@@ -1209,6 +1241,7 @@ impl EncFs {
     /// them back ([`diriv::write_back`]), so a failure here, including one
     /// a writable reverse view reports when it validates the data, leaves
     /// the source the only good copy.
+    #[instrument(level = "trace", skip_all)]
     fn copy_file_contents_locked(
         &self,
         real_src: &Path,
@@ -1256,6 +1289,7 @@ struct RenameHooks<'a> {
 }
 
 impl recrypt::Hooks for RenameHooks<'_> {
+    #[instrument(level = "trace", skip_all)]
     fn copy_file(
         &mut self,
         _r: &Recrypt<'_>,
@@ -1268,11 +1302,13 @@ impl recrypt::Hooks for RenameHooks<'_> {
         self.fs.copy_file_contents_locked(src, &dest, src_iv)
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn sync(&mut self, file: &File) -> anyhow::Result<()> {
         diriv::write_back(file).context("writing back the copy")?;
         Ok(())
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn finished(&mut self, meta: &fs::Metadata, dst: &Path) {
         self.copied.push(removed_inode(meta));
         self.fs.forget_xattr_iv_of(dst);
@@ -1286,6 +1322,7 @@ impl recrypt::Hooks for RenameHooks<'_> {
 /// Makes the stored `user.encfs.*` attributes of `real_dst`, and those under
 /// the volume's plaintext prefixes, match `real_src`'s, IV seed first: the
 /// [`copy_backing_xattrs`] case where the volume encrypts attributes.
+#[instrument(level = "trace", skip_all)]
 fn copy_stored_xattrs(
     config: &crate::config::EncfsConfig,
     real_src: &Path,
@@ -1313,6 +1350,7 @@ fn copy_stored_xattrs(
 /// filesystem allows it and passed over otherwise. Works on backing paths
 /// alone; a mount must also drop any IV it cached for `real_dst`'s inode
 /// (`EncFs::forget_xattr_iv_of`).
+#[instrument(level = "trace", skip_all)]
 pub fn copy_backing_xattrs(
     config: &crate::config::EncfsConfig,
     real_src: &Path,
@@ -1338,6 +1376,7 @@ pub fn copy_backing_xattrs(
 /// Makes the attributes of `real_dst` named by `keep` match `real_src`'s,
 /// IV seed first. A name `optional` accepts that can't be written or
 /// removed is passed over.
+#[instrument(level = "trace", skip_all)]
 fn sync_xattrs(
     real_src: &Path,
     real_dst: &Path,
@@ -1452,6 +1491,7 @@ const XATTR_READ_GUESS: usize = 256;
 /// [`XATTR_READ_GUESS`] bytes. A read that fills the buffer may be truncated
 /// (FreeBSD truncates rather than failing with `ERANGE`), so it is redone at
 /// the probed size.
+#[instrument(level = "trace", skip_all)]
 fn read_stored_xattr(c_path: &CStr, c_name: &CStr) -> Result<Vec<u8>, Errno> {
     let mut value = vec![0u8; XATTR_READ_GUESS];
     match passthrough::getxattr_nofollow(c_path, c_name, &mut value) {
@@ -1470,6 +1510,7 @@ fn read_stored_xattr(c_path: &CStr, c_name: &CStr) -> Result<Vec<u8>, Errno> {
 /// [`xattr_name::IV_SEED_LEN`] bytes. The buffer has a spare byte, so a read
 /// that fills it shows an oversized seed even where reads truncate.
 /// A damaged seed is logged by path relative to the volume `root`.
+#[instrument(level = "trace", skip_all)]
 fn read_iv_seed(
     c_path: &CStr,
     root: &Path,
@@ -1496,6 +1537,7 @@ fn read_iv_seed(
 }
 
 /// Whether `path` leads to the inode `file` is open on.
+#[instrument(level = "trace", skip_all)]
 fn is_same_file(path: &Path, file: &File) -> bool {
     match (fs::symlink_metadata(path), file.metadata()) {
         (Ok(at_path), Ok(open)) => at_path.dev() == open.dev() && at_path.ino() == open.ino(),
@@ -1534,6 +1576,7 @@ impl StagedDir<'_> {
     /// A rename into place that reported failure may still have happened (a
     /// network filesystem can retry one that succeeded), and then the
     /// directory, its sidecar and its mode are left alone.
+    #[instrument(level = "trace", skip_all)]
     fn discard(self) {
         use std::os::unix::fs::PermissionsExt;
         if stat_at(self.parent.as_raw_fd(), &self.name).map(|(id, _)| id) != Ok(self.id) {
@@ -1601,6 +1644,7 @@ impl RemovedSidecar {
     /// Re-creates the sidecar with the same bytes, so the names already in
     /// the directory stay valid, and restores the directory's mode, even
     /// if re-creating the sidecar fails.
+    #[instrument(level = "trace", skip_all)]
     fn restore(self, dir: &Path) -> std::io::Result<()> {
         // Syncing the sidecar opens the directory, which also needs read
         // access. Access granted for the removal includes it.
@@ -1636,6 +1680,7 @@ fn placement_errno(e: libc::c_int) -> libc::c_int {
 
 /// Fails with `EEXIST` if anything, even a dangling symlink, is at `name`
 /// relative to `dirfd`.
+#[instrument(level = "trace", skip_all)]
 fn check_absent_at(dirfd: RawFd, name: &CStr) -> OpResult {
     match stat_at(dirfd, name) {
         Ok(_) => Err(libc::EEXIST),
@@ -1645,6 +1690,7 @@ fn check_absent_at(dirfd: RawFd, name: &CStr) -> OpResult {
 }
 
 /// The entries of `dir` other than its sidecar.
+#[instrument(level = "trace", skip_all)]
 fn entries_besides_sidecar(
     dir: &Path,
 ) -> std::io::Result<impl Iterator<Item = std::io::Result<fs::DirEntry>>> {
@@ -1656,6 +1702,7 @@ fn entries_besides_sidecar(
 /// [`diriv::staging_name`]), if it holds nothing but its sidecar, returning
 /// whether it is gone. One that holds more is a directory whose rename into
 /// place a crash lost after names were created in it, and is kept.
+#[instrument(level = "trace", skip_all)]
 fn remove_staged(dir: &Path) -> Result<bool, libc::c_int> {
     if let Err(e) = fs::symlink_metadata(dir) {
         return match e.kind() {
@@ -1684,6 +1731,7 @@ fn remove_staged(dir: &Path) -> Result<bool, libc::c_int> {
 /// Adds owner read, write and search permission to `dir` when this process
 /// lacks any of the `access` (`R_OK`, `W_OK`, `X_OK`) it needs, returning
 /// the original mode to restore afterwards.
+#[instrument(level = "trace", skip_all)]
 fn grant_dir_access(dir: &Path, access: libc::c_int) -> Result<Option<u32>, libc::c_int> {
     use std::os::unix::fs::PermissionsExt;
     let c_dir = c_path(dir).map_err(|e| e.raw())?;
@@ -1695,6 +1743,7 @@ fn grant_dir_access(dir: &Path, access: libc::c_int) -> Result<Option<u32>, libc
     Ok(Some(mode))
 }
 
+#[instrument(level = "trace", skip_all)]
 fn restore_dir_mode(dir: &Path, original_mode: Option<u32>) {
     use std::os::unix::fs::PermissionsExt;
     if let Some(mode) = original_mode {
@@ -1707,6 +1756,7 @@ impl EncFs {
     ///
     /// Callers must hold the file's write lock: this replaces the IV every
     /// existing handle on the inode encrypts under.
+    #[instrument(level = "trace", skip_all)]
     fn write_file_header(&self, file: &File, external_iv: u64) -> Result<FileIv, libc::c_int> {
         let (header, file_iv) = self.cipher.encrypt_header(external_iv).map_err(|e| {
             error!("Failed to generate header: {}", e);
@@ -1721,6 +1771,7 @@ impl EncFs {
     /// `path_iv` ([`crate::config::EncfsConfig::read_file_iv`]), returning `None` when the
     /// file is too short to hold one (e.g. freshly created via `mknod`).
     /// `backing_path` names the file in logs.
+    #[instrument(level = "trace", skip_all)]
     fn read_file_header(
         &self,
         file: &File,
@@ -1799,6 +1850,7 @@ impl EncFs {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[instrument(level = "trace", skip_all)]
     fn truncate_expand(
         &self,
         file_ref: &File,
@@ -1859,6 +1911,7 @@ impl EncFs {
         Ok(())
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn truncate_shrink(
         &self,
         file_ref: &File,
@@ -1916,6 +1969,7 @@ impl EncFs {
 
 /// Errno-based operation bodies shared by the `PathFilesystem` impl below.
 impl EncFs {
+    #[instrument(level = "trace", skip_all)]
     fn statfs_impl(&self) -> Result<ReplyStatFs, libc::c_int> {
         // Check underlying filesystem of the root
         let mut stat = statfs_path(&self.root).map_err(|e| e.raw())?;
@@ -1923,6 +1977,7 @@ impl EncFs {
         Ok(stat)
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn do_chmod(&self, path: Option<&Path>, handle: Option<&FileHandle>, mode: u32) -> OpResult {
         self.ensure_writable()?;
 
@@ -1936,6 +1991,7 @@ impl EncFs {
         passthrough::chmod_fd(handle.file.as_raw_fd(), mode).map_err(|e| e.raw())
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn do_chown(
         &self,
         path: Option<&Path>,
@@ -1971,6 +2027,7 @@ impl EncFs {
             .map_err(|e| e.raw())
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn do_truncate(&self, path: Option<&Path>, handle: Option<&FileHandle>, size: u64) -> OpResult {
         self.ensure_writable()?;
 
@@ -2089,6 +2146,7 @@ impl EncFs {
         })
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn do_utimens(
         &self,
         req: Request,
@@ -2200,6 +2258,7 @@ impl EncFs {
         self.entry_for_new_inode(&path)
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn attr_for_path(
         &self,
         path: Option<&Path>,
@@ -2246,6 +2305,7 @@ impl EncFs {
 
     /// Attributes plus node state for a path, as returned by the operations
     /// that hand a node back to the runtime.
+    #[instrument(level = "trace", skip_all)]
     fn entry_for_path(&self, path: &Path) -> Result<PathEntry<FileState>, libc::c_int> {
         let (attr, key) = self.attr_and_key_for_path(Some(path), None, false)?;
         Ok(PathEntry::new(attr, self.file_states.get_by_key(key)))
@@ -2254,11 +2314,13 @@ impl EncFs {
     /// As [`EncFs::entry_for_path`], for an inode this operation just
     /// created. Its number may be one a deleted inode had, whose state is
     /// still alive; nothing cached for that one applies.
+    #[instrument(level = "trace", skip_all)]
     fn entry_for_new_inode(&self, path: &Path) -> Result<PathEntry<FileState>, libc::c_int> {
         Ok(fresh_entry(self.entry_for_path(path)?))
     }
 
     /// As [`EncFs::entry_for_new_inode`], from the new inode's metadata.
+    #[instrument(level = "trace", skip_all)]
     fn entry_for_new_metadata(&self, metadata: &fs::Metadata) -> PathEntry<FileState> {
         let state = self
             .file_states
@@ -2266,6 +2328,7 @@ impl EncFs {
         fresh_entry(PathEntry::new(self.attr_from_metadata(metadata), state))
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn attr_from_metadata(&self, metadata: &fs::Metadata) -> FileAttr {
         let mut size = metadata.len();
         // Adjust size for header and MAC
@@ -2435,6 +2498,7 @@ impl EncFs {
         })
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn read_impl(
         &self,
         path: Option<&Path>,
@@ -2472,6 +2536,7 @@ impl EncFs {
         }
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn write_impl(
         &self,
         path: Option<&Path>,
@@ -2638,6 +2703,7 @@ impl EncFs {
     /// The directory's IVs aren't cached: its path may be out of date if the
     /// parent has moved, and caching by path takes the sidecar write lock.
     /// The first lookup reads the sidecar.
+    #[instrument(level = "trace", skip_all)]
     fn place_staged(&self, staged: &StagedDir<'_>, entry: &NewEntry) -> OpResult {
         let parent_fd = staged.parent.as_raw_fd();
         match passthrough::rename_noreplace_at(parent_fd, &staged.name, parent_fd, &entry.name) {
@@ -2657,6 +2723,7 @@ impl EncFs {
     /// replaced: a placed directory always holds its sidecar, so the rename
     /// fails (`EEXIST`) rather than replace it. Racing operations on one
     /// name may fail; they can't lose a directory.
+    #[instrument(level = "trace", skip_all)]
     fn place_staged_locked(&self, staged: &StagedDir<'_>, entry: &NewEntry) -> OpResult {
         let parent_fd = staged.parent.as_raw_fd();
         let _guard = self.sidecar_write_lock();
@@ -2682,6 +2749,7 @@ impl EncFs {
     /// `mode` through the open directory before the sync. So it is never seen
     /// under its encrypted name with more access than requested, and needs no
     /// chmod at all when `mode` already allows the owner in.
+    #[instrument(level = "trace", skip_all)]
     fn stage_dir<'a>(
         &'a self,
         req: &Request,
@@ -2830,6 +2898,7 @@ impl EncFs {
     /// Removes a directory whose only entry is its sidecar. If the removal
     /// still fails (say, an entry appeared behind the mount), the sidecar is
     /// put back with the same bytes so existing names stay valid.
+    #[instrument(level = "trace", skip_all)]
     fn rmdir_with_sidecar(&self, real_path: &Path) -> OpResult {
         let _guard = self.sidecar_write_lock();
         let meta = fs::symlink_metadata(real_path).map_err(io_errno)?;
@@ -3082,6 +3151,7 @@ impl EncFs {
     /// The node state stands for the inode at `c_path` even after a rename
     /// that copied the entry to a new inode: the copy carries the seed, so
     /// the IV is the same.
+    #[instrument(level = "trace", skip_all)]
     fn xattr_iv(&self, state: &FileState, c_path: &CStr) -> Result<Option<u64>, libc::c_int> {
         if let Some(iv) = state.cached_xattr_iv() {
             return Ok(Some(iv));
@@ -3097,6 +3167,7 @@ impl EncFs {
     /// As [`EncFs::xattr_iv`], first storing a fresh random seed on an inode
     /// that has none. Concurrent callers agree on one seed: it is created
     /// exclusively, and a caller that loses reads the winner's.
+    #[instrument(level = "trace", skip_all)]
     fn xattr_iv_or_create(&self, state: &FileState, c_path: &CStr) -> Result<u64, libc::c_int> {
         if let Some(iv) = self.xattr_iv(state, c_path)? {
             return Ok(iv);
@@ -3123,6 +3194,7 @@ impl EncFs {
         }
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn xattr_iv_from_seed(&self, seed: &[u8; xattr_name::IV_SEED_LEN]) -> Result<u64, libc::c_int> {
         self.cipher.xattr_iv(seed).map_err(|e| {
             error!("Failed to derive xattr IV: {}", e);
@@ -3134,6 +3206,7 @@ impl EncFs {
     /// existing inode whose seed was just replaced, or a new one under a
     /// deleted inode's number: a live state for it must not keep an IV
     /// cached before.
+    #[instrument(level = "trace", skip_all)]
     fn forget_xattr_iv_of(&self, real_path: &Path) {
         if self.config.encrypts_xattrs()
             && let Ok(meta) = fs::symlink_metadata(real_path)
@@ -3224,6 +3297,7 @@ pub fn backing_name(root: &Path, real_path: &Path) -> PathBuf {
 }
 
 impl rpc::Mount for EncFs {
+    #[instrument(level = "trace", skip_all)]
     fn info(&self) -> rpc::Info {
         rpc::Info::new(
             &self.root,
@@ -3234,6 +3308,7 @@ impl rpc::Mount for EncFs {
         )
     }
 
+    #[instrument(level = "trace", skip_all)]
     fn lock(&self) -> Option<rpc::IdleLockInfo> {
         let lock = self.idle_lock.as_ref()?;
         lock.lock();
@@ -3260,6 +3335,7 @@ impl PathFilesystem for EncFs {
     /// A root whose backing directory cannot be stat'd is a broken mount, so
     /// rather than fail here (which the runtime cannot report) fall back to a
     /// sentinel key; every operation through it will fail on its own.
+    #[instrument(level = "trace", skip_all)]
     fn root_state(&mut self) -> Arc<FileState> {
         let key = fs::symlink_metadata(&self.root)
             .map(|metadata| (metadata.dev(), metadata.ino()))
@@ -3275,6 +3351,7 @@ impl PathFilesystem for EncFs {
     /// lock: getxattr of one is answered while locked, and setxattr or
     /// removexattr of one fails with `EPERM` either way, so prompting for it
     /// could only unlock the mount for a call that can't succeed.
+    #[instrument(level = "trace", skip_all)]
     fn admit(&self, request: &Admission<'_>) -> Result<(), Errno> {
         let Some(lock) = &self.idle_lock else {
             return Ok(());

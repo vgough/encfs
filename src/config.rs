@@ -1428,6 +1428,7 @@ impl EncfsConfig {
 
     /// The file IV of `file`, a file whose path IV is `path_iv`: decrypted
     /// from its header, or [`EncfsConfig::headerless_file_iv`] without one.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn read_file_iv(
         &self,
         cipher: &dyn Cipher,

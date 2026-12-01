@@ -139,6 +139,7 @@ impl<'a> BlockCodec<'a> {
         }
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn decrypt_block(
         &self,
         block_num: u64,
@@ -162,6 +163,7 @@ impl<'a> BlockCodec<'a> {
         }
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn encrypt_block(
         &self,
         block_num: u64,
@@ -174,6 +176,7 @@ impl<'a> BlockCodec<'a> {
         }
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn decrypt_legacy_block(
         &self,
         block_num: u64,
@@ -221,6 +224,7 @@ impl<'a> BlockCodec<'a> {
         Ok(plaintext.to_vec())
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn decrypt_aes_gcm_siv_block(
         &self,
         block_num: u64,
@@ -244,6 +248,7 @@ impl<'a> BlockCodec<'a> {
         Ok(plaintext)
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn encrypt_legacy_block(
         &self,
         block_num: u64,
@@ -275,6 +280,7 @@ impl<'a> BlockCodec<'a> {
         Ok(block)
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn encrypt_aes_gcm_siv_block(
         &self,
         block_num: u64,

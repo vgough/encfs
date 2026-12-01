@@ -19,6 +19,7 @@ use anyhow::{Result, anyhow};
 const ABSOLUTE_MARK: u8 = b'+';
 
 /// Encrypts a plaintext symlink `target` for a link whose path IV is `link_iv`.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn encrypt(
     cipher: &dyn Cipher,
     config: &EncfsConfig,
@@ -40,6 +41,7 @@ pub fn encrypt(
 }
 
 /// Decrypts an on-disk symlink target for a link whose path IV is `link_iv`.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn decrypt(
     cipher: &dyn Cipher,
     config: &EncfsConfig,
@@ -65,6 +67,7 @@ pub fn decrypt(
 /// Applies `code` to each `/`-separated component of `path`, mirroring C++
 /// `NameIO::recodePath`: separators (including repeated or trailing ones),
 /// `.` and `..` pass through, and the IV chains from 0 when `chained`.
+#[tracing::instrument(level = "trace", skip_all)]
 fn recode(
     path: &[u8],
     chained: bool,

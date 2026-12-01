@@ -66,6 +66,7 @@ pub fn is_request_admission(request: &Admission<'_>) -> bool {
 /// Refuses a setxattr or removexattr of attribute `name` on the node at
 /// `path` if it is a request: requests are not attributes, and the prefix is
 /// reserved for commands.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn refuse_write(path: &Path, name: &OsStr) -> Result<(), libc::c_int> {
     if is_request(path, name) {
         debug!(
@@ -80,6 +81,7 @@ pub fn refuse_write(path: &Path, name: &OsStr) -> Result<(), libc::c_int> {
 /// The NUL-separated attribute list of the node at `path` without request
 /// names: requests are not attributes, and an attribute stored under one of
 /// their names on the root can't be read back.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn without_requests(path: &Path, list: Vec<u8>) -> Vec<u8> {
     let names = || list.split_inclusive(|&b| b == 0);
     if path != Path::new("/") || !names().any(is_rpc_name) {
@@ -350,6 +352,7 @@ type Handler = fn(&Request, &dyn Mount) -> Result<Value, RpcError>;
 /// that lacks what it acts on (`lock` without an idle lock).
 const HANDLERS: &[(&str, Handler)] = &[("info", info), ("lock", lock)];
 
+#[tracing::instrument(level = "trace", skip_all)]
 fn info(request: &Request, mount: &dyn Mount) -> Result<Value, RpcError> {
     no_params(request)?;
     Ok(json!(mount.info()))
@@ -357,6 +360,7 @@ fn info(request: &Request, mount: &dyn Mount) -> Result<Value, RpcError> {
 
 /// Locking only ever takes access away and is idempotent, so a getxattr
 /// (which a size probe repeats) may carry it.
+#[tracing::instrument(level = "trace", skip_all)]
 fn lock(request: &Request, mount: &dyn Mount) -> Result<Value, RpcError> {
     no_params(request)?;
     let state = mount
@@ -365,6 +369,7 @@ fn lock(request: &Request, mount: &dyn Mount) -> Result<Value, RpcError> {
     Ok(json!(state))
 }
 
+#[tracing::instrument(level = "trace", skip_all)]
 fn run(name: &[u8], mount: &dyn Mount) -> Result<Value, RpcError> {
     let request = parse(name)?;
     let (_, handler) = HANDLERS
@@ -384,6 +389,7 @@ fn run(name: &[u8], mount: &dyn Mount) -> Result<Value, RpcError> {
 /// running the mount, or root: with `--public` other users reach the root
 /// too, and the reply names the encrypted directory even where `--fsname`
 /// keeps it out of the mount table. Every other failure is in the reply.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn respond(name: &OsStr, caller_uid: u32, mount: &dyn Mount) -> Result<Vec<u8>, libc::c_int> {
     let owner = unsafe { libc::geteuid() };
     if caller_uid != 0 && caller_uid != owner {

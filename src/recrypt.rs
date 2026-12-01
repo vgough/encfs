@@ -90,6 +90,7 @@ impl<'a> Recrypt<'a> {
 
     /// Whether moving the entry `meta` describes to a new path IV changes
     /// its stored bytes, or those of anything below it.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn depends_on_path(&self, meta: &fs::Metadata) -> bool {
         let t = meta.file_type();
         if t.is_file() {
@@ -108,6 +109,7 @@ impl<'a> Recrypt<'a> {
     /// header, only the header is re-encrypted: the blocks depend on the
     /// file IV, which carries over. Without one every block is
     /// re-encrypted. Returns the file IV `dst`'s header holds.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn copy_file_contents(
         &self,
         src: &File,
@@ -148,6 +150,7 @@ impl<'a> Recrypt<'a> {
 
     /// The stored target of a symlink at path IV `dst_iv` that points
     /// where `stored`, stored for path IV `src_iv`, does.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn symlink_target(&self, stored: &[u8], src_iv: u64, dst_iv: u64) -> Result<Vec<u8>> {
         if !self.config.symlink_target_depends_on_path() || src_iv == dst_iv {
             return Ok(stored.to_vec());
@@ -162,6 +165,7 @@ impl<'a> Recrypt<'a> {
     /// backing filesystem allows it. Mode, timestamps and the attributes a
     /// mount shows carry over. `dst` may be an existing empty directory
     /// when `src` is a directory.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn copy_tree(
         &self,
         src: &Path,
@@ -228,6 +232,7 @@ impl<'a> Recrypt<'a> {
 
     /// The plaintext names of `entries`, children of a directory whose
     /// names IV is `names_iv`, that decode.
+    #[tracing::instrument(level = "trace", skip_all)]
     fn decodable_names(&self, entries: &[fs::DirEntry], names_iv: u64) -> HashSet<Vec<u8>> {
         entries
             .iter()
@@ -245,6 +250,7 @@ impl<'a> Recrypt<'a> {
     /// then renamed along with the directory (its base re-encrypted, its
     /// suffix kept) so it stays recoverable under the new path. A conflict
     /// copy whose base is uncertain keeps its old name, with a warning.
+    #[tracing::instrument(level = "trace", skip_all)]
     fn conflict_base(
         &self,
         dir: &Path,
@@ -280,6 +286,7 @@ impl<'a> Recrypt<'a> {
     /// Copies `src` to `dst` as it is, names and bytes: a hard link for
     /// anything but a directory or symlink where the backing filesystem
     /// allows one, a byte copy otherwise.
+    #[tracing::instrument(level = "trace", skip_all)]
     fn copy_raw(
         &self,
         src: &Path,
@@ -326,6 +333,7 @@ impl<'a> Recrypt<'a> {
 
     /// Gives the new inode `dst` the attributes, mode and timestamps of
     /// `src`, and tells `hooks` about both.
+    #[tracing::instrument(level = "trace", skip_all)]
     fn finish(
         &self,
         src: &Path,
@@ -340,6 +348,7 @@ impl<'a> Recrypt<'a> {
     }
 
     /// Syncs the directory `dir` of the copy, so its entries are durable.
+    #[tracing::instrument(level = "trace", skip_all)]
     fn sync_dir(&self, dir: &Path, hooks: &mut dyn Hooks) -> Result<()> {
         let name = || self.name(dir);
         let d = diriv::open_dir_to_sync(dir)
@@ -352,6 +361,7 @@ impl<'a> Recrypt<'a> {
     /// Creates the directory `dst` for a copy, private until the copy is
     /// finished, or takes over an existing empty one (a rename may replace
     /// it).
+    #[tracing::instrument(level = "trace", skip_all)]
     fn create_dir(&self, dst: &Path) -> Result<()> {
         match fs::create_dir(dst) {
             Ok(()) => {}
@@ -373,6 +383,7 @@ impl<'a> Recrypt<'a> {
 /// Gives `dst` the attributes a mount shows of `src` (see
 /// [`crate::fs::copy_backing_xattrs`]), then `meta`'s mode and timestamps.
 /// The attributes go first, while `dst` is still writable.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn copy_metadata(
     config: &EncfsConfig,
     src: &Path,
@@ -413,6 +424,7 @@ fn link_unsupported(e: &io::Error) -> bool {
 }
 
 /// Creates the file `dst` for a copy, private until the copy is finished.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn create_file(dst: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -424,6 +436,7 @@ pub fn create_file(dst: &Path) -> io::Result<File> {
 
 /// `fsync` of a directory, so the entries just made in it are durable. An
 /// error names `dir` relative to the volume `root`.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn sync_dir(root: &Path, dir: &Path) -> Result<()> {
     let name = || backing_name(root, dir);
     let d =
@@ -433,6 +446,7 @@ pub fn sync_dir(root: &Path, dir: &Path) -> Result<()> {
 }
 
 /// Removes the entry at `path`, a whole tree for a directory.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn remove_entry(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path)?.is_dir() {
         fs::remove_dir_all(path)

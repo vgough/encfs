@@ -62,6 +62,7 @@ impl<C> BlockPrimitive for Primitive<C>
 where
     C: BlockCipher + BlockEncryptMut + BlockDecryptMut + BlockCipherKeyInit,
 {
+    #[tracing::instrument(level = "trace", skip_all)]
     fn cbc_encrypt(&self, data: &mut [u8], key: &[u8], iv: &[u8]) -> Result<()> {
         let mut out = vec![0u8; data.len()];
         let cipher = cbc::Encryptor::<C>::new_from_slices(key, iv)
@@ -73,6 +74,7 @@ where
         Ok(())
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn cbc_decrypt(&self, data: &mut [u8], key: &[u8], iv: &[u8]) -> Result<()> {
         let mut out = vec![0u8; data.len()];
         let cipher = cbc::Decryptor::<C>::new_from_slices(key, iv)
@@ -84,6 +86,7 @@ where
         Ok(())
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn cfb_encrypt(&self, data: &mut [u8], key: &[u8], iv: &[u8]) -> Result<()> {
         let cipher = cfb_mode::Encryptor::<C>::new_from_slices(key, iv)
             .map_err(|e| anyhow!("CFB encrypt init failed: {}", e))?;
@@ -91,6 +94,7 @@ where
         Ok(())
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn cfb_decrypt(&self, data: &mut [u8], key: &[u8], iv: &[u8]) -> Result<()> {
         let cipher = cfb_mode::Decryptor::<C>::new_from_slices(key, iv)
             .map_err(|e| anyhow!("CFB decrypt init failed: {}", e))?;
@@ -451,6 +455,7 @@ impl SslCipher {
 
     // ... (stream_decode, calculate_iv, etc.)
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn mac_16(&self, data: &[u8], iv: u64) -> Result<(u16, u64)> {
         let mac64 = self.mac_64(data, iv)?;
         let mac32 = ((mac64 >> 32) as u32) ^ (mac64 as u32);
@@ -501,6 +506,7 @@ impl SslCipher {
         Ok(u64::from_be_bytes(h))
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn mac_64_no_iv(&self, data: &[u8]) -> Result<u64> {
         Self::mac_64_no_iv_with_key(data, &self.key)
     }
@@ -530,6 +536,7 @@ impl SslCipher {
         Ok(((mac64 >> 32) as u32) ^ (mac64 as u32))
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn mac_64(&self, data: &[u8], iv: u64) -> Result<u64> {
         Self::mac_64_with_key(data, iv, &self.key)
     }
@@ -537,6 +544,7 @@ impl SslCipher {
     /// Derives `(name_iv, reserved)` from a directory's sidecar bytes:
     /// `HMAC-SHA256(key, "encfs.diriv.v1\0" || diriv)`, with each IV read as a
     /// little-endian u64 from the first and second 8 bytes of the digest.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn directory_ivs(&self, diriv: &[u8]) -> Result<(u64, u64)> {
         let digest = self.labeled_hmac_sha256(DIRECTORY_IV_LABEL, diriv)?;
         let half = |range: std::ops::Range<usize>| {
@@ -548,6 +556,7 @@ impl SslCipher {
     /// Derives the IV for an inode's encrypted extended attributes from the
     /// seed stored on it: `HMAC-SHA256(key, "encfs.xattriv.v1\0" || seed)`,
     /// read as a little-endian u64 from the first 8 bytes of the digest.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn xattr_iv(&self, seed: &[u8]) -> Result<u64> {
         let digest = self.labeled_hmac_sha256(XATTR_IV_LABEL, seed)?;
         Ok(u64::from_le_bytes(
@@ -576,6 +585,7 @@ impl SslCipher {
     /// EncFS uses a unique "shuffle/flip" algorithm on top of the cipher
     /// to diffuse changes. It performs two passes of encryption/decryption
     /// with different IVs (derived from the block IV).
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn legacy_stream_decode(
         &self,
         data: &mut [u8],
@@ -602,6 +612,7 @@ impl SslCipher {
         Ok(())
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn calculate_iv(&self, seed: u64, key: &[u8], iv: &[u8]) -> Result<Vec<u8>> {
         if self.iface.major >= 3 {
             // HMAC(key, iv || seed)
@@ -665,12 +676,14 @@ impl SslCipher {
         Ok(new_iv)
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn decrypt_filename(&self, encoded_name: &str, iv: u64) -> Result<(Vec<u8>, u64)> {
         self.decrypt_filename_opt(encoded_name, self.name_iv_arg(iv))
     }
 
     /// Decrypts a name encoded with no IV at all (C++ `iv == nullptr`), as
     /// used for absolute symlink targets on legacy volumes.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn decrypt_filename_no_iv(&self, encoded_name: &str) -> Result<Vec<u8>> {
         Ok(self.decrypt_filename_opt(encoded_name, None)?.0)
     }
@@ -684,6 +697,7 @@ impl SslCipher {
         }
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn decrypt_filename_stream(
         &self,
         encoded_name: &str,
@@ -722,6 +736,7 @@ impl SslCipher {
         Ok((name_data, new_iv))
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn decrypt_filename_block(
         &self,
         encoded_name: &str,
@@ -778,12 +793,14 @@ impl SslCipher {
         Ok((block_data, new_iv))
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn encrypt_filename(&self, plaintext_name: &[u8], iv: u64) -> Result<(String, u64)> {
         self.encrypt_filename_opt(plaintext_name, self.name_iv_arg(iv))
     }
 
     /// Encrypts a name with no IV at all (C++ `iv == nullptr`), as used for
     /// absolute symlink targets on legacy volumes.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn encrypt_filename_no_iv(&self, plaintext_name: &[u8]) -> Result<String> {
         Ok(self.encrypt_filename_opt(plaintext_name, None)?.0)
     }
@@ -822,6 +839,7 @@ impl SslCipher {
         }
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn encrypt_filename_stream(
         &self,
         plaintext_name: &[u8],
@@ -851,6 +869,7 @@ impl SslCipher {
         Ok((encoded, new_iv))
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn encrypt_filename_block(
         &self,
         plaintext_name: &[u8],
@@ -897,6 +916,7 @@ impl SslCipher {
         Ok((encoded, new_iv))
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn stream_encode(&self, data: &mut [u8], iv64: u64, key: &[u8], iv: &[u8]) -> Result<()> {
         // Pass 1: Shuffle -> Encrypt(IV)
         Self::shuffle_bytes(data);
@@ -914,6 +934,7 @@ impl SslCipher {
         Ok(())
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn block_encode(&self, data: &mut [u8], iv64: u64, key: &[u8], iv: &[u8]) -> Result<()> {
         let ivec = self.calculate_iv(iv64, key, iv)?;
         self.block_encrypt_inplace(data, key, &ivec)
@@ -970,6 +991,7 @@ impl SslCipher {
     /// Decrypts a per-file IV header. `header` must be exactly the configured
     /// header length (8 bytes narrow, 12 bytes wide) — the caller reads that
     /// many bytes from disk via `EncfsConfig::header_size()`.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn decrypt_header(&self, header: &mut [u8], external_iv: u64) -> Result<FileIv> {
         let expected_len = if self.wide_file_iv { 12 } else { 8 };
         if header.len() != expected_len {
@@ -999,6 +1021,7 @@ impl SslCipher {
     /// Generates a fresh per-file IV header, returning `(header, file_iv)`.
     /// The header is exactly 8 (narrow) or 12 (wide) random bytes, selected by
     /// `set_wide_file_iv`.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn encrypt_header(&self, external_iv: u64) -> Result<(Vec<u8>, FileIv)> {
         let (mut header, file_iv) = if self.wide_file_iv {
             let mut file_iv_bytes = [0u8; 12];
@@ -1023,6 +1046,7 @@ impl SslCipher {
     /// Encrypts a specific per-file IV into its on-disk header. Rejects a
     /// `file_iv` that does not fit the configured width rather than
     /// truncating it.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn encrypt_header_with_iv(&self, file_iv: FileIv, external_iv: u64) -> Result<Vec<u8>> {
         let mut header = if self.wide_file_iv {
             file_iv.to_wide_be_bytes().to_vec()
@@ -1036,6 +1060,7 @@ impl SslCipher {
         Ok(header)
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn encrypt_block_inplace(
         &self,
         data: &mut [u8],
@@ -1114,6 +1139,7 @@ impl SslCipher {
         }
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn encrypt_block_aes_gcm_siv_inplace(
         &self,
         data: &mut [u8],
@@ -1156,6 +1182,7 @@ impl SslCipher {
         Ok(tag.into())
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn decrypt_block_aes_gcm_siv_inplace(
         &self,
         data: &mut [u8],
@@ -1216,6 +1243,7 @@ impl SslCipher {
         Ok(())
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn legacy_decrypt_block_inplace(
         &self,
         data: &mut [u8],
@@ -1233,6 +1261,7 @@ impl SslCipher {
             self.legacy_stream_decode(data, iv64, &self.key, &self.iv)
         }
     }
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn legacy_block_decode(
         &self,
         data: &mut [u8],
@@ -1413,24 +1442,28 @@ impl SslCipher {
 
     /// Encrypts an xattr name using block encryption with MAC-then-Encrypt.
     /// Format: [name] [MAC(2 bytes)] [padding] -> encrypted
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn encrypt_xattr_name(&self, name: &[u8], path_iv: u64) -> Result<Vec<u8>> {
         const NAME_IV_OFFSET: u64 = 0x2000000000000000u64;
         self.encrypt_xattr_data(name, path_iv, NAME_IV_OFFSET)
     }
 
     /// Decrypts an xattr name using block encryption with MAC-then-Encrypt.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn decrypt_xattr_name(&self, encrypted_name: &[u8], path_iv: u64) -> Result<Vec<u8>> {
         const NAME_IV_OFFSET: u64 = 0x2000000000000000u64;
         self.decrypt_xattr_data(encrypted_name, path_iv, NAME_IV_OFFSET)
     }
 
     /// Encrypts an xattr value using block encryption with MAC-then-Encrypt.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn encrypt_xattr_value(&self, value: &[u8], path_iv: u64) -> Result<Vec<u8>> {
         const VALUE_IV_OFFSET: u64 = 0x1000000000000000u64;
         self.encrypt_xattr_data(value, path_iv, VALUE_IV_OFFSET)
     }
 
     /// Decrypts an xattr value using block encryption with MAC-then-Encrypt.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn decrypt_xattr_value(&self, encrypted_value: &[u8], path_iv: u64) -> Result<Vec<u8>> {
         const VALUE_IV_OFFSET: u64 = 0x1000000000000000u64;
         self.decrypt_xattr_data(encrypted_value, path_iv, VALUE_IV_OFFSET)
