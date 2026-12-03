@@ -225,6 +225,7 @@ fn main() -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     let xattrs_available = config.xattrs_available();
+    let directory_iv = config.directory_iv;
 
     let mut password = if let Some(prog) = args.extpass {
         use std::process::Command;
@@ -360,7 +361,6 @@ fn main() -> Result<()> {
                 None => fs,
             };
 
-            #[allow(unused_mut)] // only macOS adds options here
             let mut mount_config = mount::MountConfig {
                 subtype: Some("encfs".to_string()),
                 allow_other: args.public,
@@ -368,6 +368,7 @@ fn main() -> Result<()> {
                 read_only: args.read_only,
                 ..mount::MountConfig::new(fs_name)
             };
+            apply_cache_ttls(&mut mount_config, directory_iv);
             // macFUSE then refuses `com.apple.*` attributes itself, so the
             // per-file provenance and Finder metadata macOS manages never
             // reach the filesystem (or its encrypted xattr storage).
@@ -393,6 +394,24 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Positive entry/attribute cache TTL for forward `directory_iv` mounts.
+/// Directory IV mode assumes all backing-directory changes happen through the
+/// live mount (`DirIvCache`), so caching positive lookups longer is safe.
+const DIRECTORY_IV_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Configures kernel entry/attribute cache TTLs on `mount_config`.
+///
+/// Forward `directory_iv` mounts use a 60s positive `entry_ttl` and `attr_ttl`
+/// while leaving `negative_ttl` at the 1s default; non-`directory_iv` mounts keep
+/// all TTLs at the 1s default so external backing-directory writers (e.g. Dropbox)
+/// remain visible.
+fn apply_cache_ttls(mount_config: &mut mount::MountConfig, directory_iv: bool) {
+    if directory_iv {
+        mount_config.entry_ttl = DIRECTORY_IV_CACHE_TTL;
+        mount_config.attr_ttl = DIRECTORY_IV_CACHE_TTL;
+    }
 }
 
 /// Detach into the background. With `ready`, the parent waits for the daemon
@@ -444,5 +463,34 @@ fn daemonize(ready: Option<&dyn Fn() -> Result<()>>) -> Result<()> {
             result
         }
         Outcome::Child(Err(e)) => Err(daemon_error(&e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn directory_iv_uses_longer_positive_cache_ttls() {
+        let mut config = mount::MountConfig::new("encfs@test");
+        apply_cache_ttls(&mut config, true);
+        assert_eq!(config.entry_ttl, Duration::from_secs(60));
+        assert_eq!(config.attr_ttl, Duration::from_secs(60));
+        assert_eq!(config.negative_ttl, typed_fuse_core::DEFAULT_TTL);
+
+        let session = mount::build_session_config(&config, false);
+        assert_eq!(session.entry_ttl, Duration::from_secs(60));
+        assert_eq!(session.attr_ttl, Duration::from_secs(60));
+        assert_eq!(session.negative_ttl, typed_fuse_core::DEFAULT_TTL);
+    }
+
+    #[test]
+    fn non_directory_iv_keeps_default_cache_ttls() {
+        let mut config = mount::MountConfig::new("encfs@test");
+        apply_cache_ttls(&mut config, false);
+        assert_eq!(config.entry_ttl, typed_fuse_core::DEFAULT_TTL);
+        assert_eq!(config.attr_ttl, typed_fuse_core::DEFAULT_TTL);
+        assert_eq!(config.negative_ttl, typed_fuse_core::DEFAULT_TTL);
     }
 }

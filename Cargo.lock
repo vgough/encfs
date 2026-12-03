@@ -2899,9 +2899,9 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "typed-fuse"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "015268065295a8e8051aa81573330658b694a3b165f19ac87f10290be2eb9db9"
+checksum = "80bd02b94c0eb590ccf006f051c1b5f0b13628f0bf4b04b3c5196aea72db4e35"
 dependencies = [
  "libc",
  "log",
@@ -2912,9 +2912,9 @@ dependencies = [
 
 [[package]]
 name = "typed-fuse-core"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "946459ff8b16a087c8463c70297c0c05ac9f124216dfba994d273e427ca31836"
+checksum = "33cf0d35c4a6646671760462b96c72acfffdbc016d90ca26d5e8009ceb58c5ac"
 dependencies = [
  "libc",
 ]
