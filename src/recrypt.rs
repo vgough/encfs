@@ -28,7 +28,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use typed_fuse::passthrough;
 
@@ -45,7 +45,7 @@ pub trait Hooks {
         dst: &Path,
         dst_iv: u64,
     ) -> Result<()> {
-        let input = File::open(src)?;
+        let input = crate::fs::open_regular_nofollow(src)?;
         let output = create_file(dst)?;
         r.copy_file_contents(&input, src_iv, &output, dst_iv)?;
         self.sync(&output)
@@ -324,7 +324,7 @@ impl<'a> Recrypt<'a> {
         if !t.is_file() {
             bail!("can't copy {}", self.name(src).display());
         }
-        let mut input = File::open(src)?;
+        let mut input = crate::fs::open_regular_nofollow(src)?;
         let output = create_file(dst)?;
         io::copy(&mut input, &mut &output)?;
         hooks.sync(&output)?;
@@ -375,7 +375,7 @@ impl<'a> Recrypt<'a> {
                 return Err(e).with_context(|| format!("creating {}", self.name(dst).display()));
             }
         }
-        fs::set_permissions(dst, fs::Permissions::from_mode(0o700))?;
+        crate::fs::chmod_nofollow(dst, 0o700).map_err(from_errno)?;
         Ok(())
     }
 }
@@ -394,7 +394,7 @@ pub fn copy_metadata(
         .map_err(from_errno)
         .context("copying extended attributes")?;
     if !meta.file_type().is_symlink() {
-        fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        crate::fs::chmod_nofollow(dst, meta.mode() & 0o7777).map_err(from_errno)?;
     }
     let _ = passthrough::utimens_path(dst, meta.accessed().ok(), meta.modified().ok());
     Ok(())
@@ -430,6 +430,7 @@ pub fn create_file(dst: &Path) -> io::Result<File> {
         .read(true)
         .write(true)
         .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(dst)
 }
@@ -477,5 +478,32 @@ mod tests {
             assert!(text.contains(" /a/missing: "), "{text}");
             assert!(!text.contains(&*root.to_string_lossy()), "{text}");
         }
+    }
+
+    #[test]
+    fn copy_metadata_does_not_follow_dst_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let target = dir.path().join("target");
+        let dst = dir.path().join("dst");
+
+        fs::write(&src, b"source").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&target, b"target").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &dst).unwrap();
+
+        let src_meta = fs::symlink_metadata(&src).unwrap();
+        let res = copy_metadata(&EncfsConfig::standard_v7(), &src, &dst, &src_meta);
+        if cfg!(target_os = "linux") {
+            assert_eq!(errno(&res.unwrap_err()), libc::EOPNOTSUPP);
+        } else {
+            res.unwrap();
+        }
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().mode() & 0o7777,
+            0o600
+        );
     }
 }

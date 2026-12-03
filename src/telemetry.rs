@@ -133,7 +133,11 @@ pub(crate) fn deferred_layer(
         exporting: Arc::default(),
         endpoint,
     };
-    (spans.and_then(logs), pending)
+    // Compose via `Vec` rather than `Layer::and_then`: `tracing-subscriber`'s
+    // `Layered::new` checks `TypeId::of::<S>() == TypeId::of::<Registry>()`,
+    // which makes `spans.and_then(logs)` treat `spans` as `Registry` and drop
+    // `spans.max_level_hint()` in favor of `logs.max_level_hint()`.
+    (vec![spans.boxed(), logs.boxed()], pending)
 }
 
 /// Export that has been set up in the subscriber but not started.
@@ -292,10 +296,10 @@ mod tests {
             super::deferred_layer(parse_endpoint("http://unused").unwrap(), &level);
         let stderr = Captured::default();
         let writer = stderr.clone();
-        let subscriber = crate::logging_subscriber_to(
+        let subscriber = crate::logging_subscriber_with_telemetry_to(
             &level,
             layer,
-            Some(pending.exporting.clone()),
+            pending.exporting.clone(),
             move || writer.clone(),
             false,
         );

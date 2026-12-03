@@ -73,7 +73,6 @@ struct FileMeta {
 /// name and a handle opened on it converge on the same `Arc` via [`FileStates`].
 #[derive(Debug)]
 pub struct FileState {
-    key: FileKey,
     meta: RwLock<FileMeta>,
     /// IV for the inode's encrypted xattrs, once derived from its seed, so
     /// each attribute operation doesn't reread the seed. A seed never changes
@@ -84,9 +83,8 @@ pub struct FileState {
 }
 
 impl FileState {
-    fn new(key: FileKey) -> Self {
+    fn new() -> Self {
         Self {
-            key,
             meta: RwLock::new(FileMeta::default()),
             xattr_iv: Mutex::new(None),
         }
@@ -186,38 +184,9 @@ impl FileStates {
             table.sweep_at = table.entries.len().saturating_mul(2);
         }
 
-        let state = Arc::new(FileState::new(key));
+        let state = Arc::new(FileState::new());
         table.entries.insert(key, Arc::downgrade(&state));
         state
-    }
-}
-
-/// Takes the write lock on both ends of a copy.
-///
-/// Locks in ascending key order, so a copy running the other way over the same
-/// pair (a rename back) cannot deadlock against this one. When both names
-/// resolve to the same inode there is only one lock to take and the returned
-/// source guard is `None` — the destination guard covers both.
-#[instrument(level = "trace", skip_all)]
-fn lock_source_and_dest<'a>(
-    src: &'a FileState,
-    dest: &'a FileState,
-) -> (
-    Option<RwLockWriteGuard<'a, FileMeta>>,
-    RwLockWriteGuard<'a, FileMeta>,
-) {
-    match src.key.cmp(&dest.key) {
-        std::cmp::Ordering::Equal => (None, dest.write()),
-        std::cmp::Ordering::Less => {
-            let src_guard = src.write();
-            let dest_guard = dest.write();
-            (Some(src_guard), dest_guard)
-        }
-        std::cmp::Ordering::Greater => {
-            let dest_guard = dest.write();
-            let src_guard = src.write();
-            (Some(src_guard), dest_guard)
-        }
     }
 }
 
@@ -241,6 +210,12 @@ impl FileHandle {
         meta.header_iv.unwrap_or(self.headerless_iv)
     }
 }
+
+/// Prefix of sibling staging files used when a rename copies a file before
+/// renaming it into place. Starts with `.` so `readdir`, `fsck`, and
+/// `encfsctl` skip it, and distinct from [`diriv::STAGING_PREFIX`] so
+/// `rmdir` never mistakes one for a mkdir staging directory.
+const RENAME_STAGING_PREFIX: &str = ".encfs.rename-";
 
 /// Where an entry is about to be created (or renamed into place): its backing
 /// path and path IV, plus the directory and name to hand to `*at` calls.
@@ -279,14 +254,14 @@ impl NewEntry {
             .map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd())
     }
 
-    /// openat(2), always close-on-exec.
+    /// openat(2), always refusing a trailing symlink and setting close-on-exec.
     #[instrument(level = "trace", skip_all)]
     fn open(&self, flags: libc::c_int, mode: u32) -> Result<File, libc::c_int> {
         let fd = unsafe {
             libc::openat(
                 self.dirfd(),
                 self.name.as_ptr(),
-                flags | libc::O_CLOEXEC,
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 mode as libc::c_uint,
             )
         };
@@ -294,6 +269,45 @@ impl NewEntry {
             return Err(last_errno());
         }
         Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Stats the entry without following a trailing symlink.
+    #[instrument(level = "trace", skip_all)]
+    fn lstat(&self) -> Result<libc::stat, libc::c_int> {
+        lstat_at(self.dirfd(), &self.name)
+    }
+
+    /// Creates a fresh sibling staging file in the same directory as this entry,
+    /// using `O_CREAT | O_EXCL | O_NOFOLLOW` so an existing file or symlink is
+    /// never followed or overwritten before [`StagedFile::place`] swaps it in.
+    #[instrument(level = "trace", skip_all)]
+    fn stage_file(&self) -> Result<StagedFile<'_>, libc::c_int> {
+        let os_name = diriv::random_name(RENAME_STAGING_PREFIX).map_err(io_errno)?;
+        let real_path = self.real_path.with_file_name(&os_name);
+        let name = if self.dir.is_some() {
+            c_path(Path::new(&os_name))
+        } else {
+            c_path(&real_path)
+        }
+        .map_err(|e| e.raw())?;
+        let fd = unsafe {
+            libc::openat(
+                self.dirfd(),
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(last_errno());
+        }
+        Ok(StagedFile {
+            dest: self,
+            name,
+            real_path,
+            file: unsafe { File::from_raw_fd(fd) },
+            placed: false,
+        })
     }
 
     /// Creates a FIFO, device, or socket node.
@@ -381,6 +395,64 @@ impl NewEntry {
     }
 }
 
+/// A newly created sibling staging file waiting to be renamed over `dest`.
+/// Dropping an unplaced `StagedFile` removes the staging file without
+/// touching `dest`.
+struct StagedFile<'a> {
+    dest: &'a NewEntry,
+    name: CString,
+    real_path: PathBuf,
+    file: File,
+    placed: bool,
+}
+
+impl StagedFile<'_> {
+    #[instrument(level = "trace", skip_all)]
+    fn place(mut self) -> OpResult {
+        check(unsafe {
+            libc::renameat(
+                self.dest.dirfd(),
+                self.name.as_ptr(),
+                self.dest.dirfd(),
+                self.dest.name.as_ptr(),
+            )
+        })?;
+        self.placed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if !self.placed {
+            unsafe {
+                libc::unlinkat(self.dest.dirfd(), self.name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+/// Opens `path` for reading without following a trailing symlink, failing if
+/// it is not a regular file (including directories, FIFOs, and symlinks).
+#[instrument(level = "trace", skip_all)]
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let ft = file.metadata()?.file_type();
+    if !ft.is_file() {
+        let code = if ft.is_dir() {
+            libc::EISDIR
+        } else {
+            libc::EINVAL
+        };
+        return Err(io::Error::from_raw_os_error(code));
+    }
+    Ok(file)
+}
+
 /// The owner a new entry made for `caller` is given, when it differs from
 /// this process's effective uid and gid (those the kernel gives an entry
 /// this process creates), as typed-fuse's `set_ownership_fd` decides too.
@@ -402,10 +474,9 @@ fn io_errno(e: std::io::Error) -> libc::c_int {
     e.raw_os_error().unwrap_or(libc::EIO)
 }
 
-/// The identity of what `name` relative to `dirfd` is, not following a
-/// symlink, and its permission bits.
+/// Stats `name` relative to `dirfd`, without following a trailing symlink.
 #[instrument(level = "trace", skip_all)]
-fn stat_at(dirfd: RawFd, name: &CStr) -> Result<(diriv::DirId, u32), libc::c_int> {
+fn lstat_at(dirfd: RawFd, name: &CStr) -> Result<libc::stat, libc::c_int> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `name` is a valid C string and `st` is written before use.
     check(unsafe {
@@ -416,7 +487,14 @@ fn stat_at(dirfd: RawFd, name: &CStr) -> Result<(diriv::DirId, u32), libc::c_int
             libc::AT_SYMLINK_NOFOLLOW,
         )
     })?;
-    let st = unsafe { st.assume_init() };
+    Ok(unsafe { st.assume_init() })
+}
+
+/// The identity of what `name` relative to `dirfd` is, not following a
+/// symlink, and its permission bits.
+#[instrument(level = "trace", skip_all)]
+fn stat_at(dirfd: RawFd, name: &CStr) -> Result<(diriv::DirId, u32), libc::c_int> {
+    let st = lstat_at(dirfd, name)?;
     // As `MetadataExt::dev` and `ino` convert them; `st_mode` is a u16 on
     // macOS and FreeBSD, and `st_dev` an i32 on macOS.
     #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
@@ -865,23 +943,23 @@ impl EncFs {
             .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
 
         let recrypt = self.recrypt();
-        if (meta.is_dir() || meta.is_file()) && recrypt.depends_on_path(&meta) {
+        if meta.is_file() && recrypt.depends_on_path(&meta) {
+            let dest_entry = NewEntry::from_path(real_dest, dest_iv)?;
+            return self.rename_file_by_copy(&real_source, source_iv, &dest_entry, &meta);
+        }
+        if meta.is_dir() && recrypt.depends_on_path(&meta) {
             if real_source == real_dest {
                 return Ok(());
             }
             // What rename(2) would refuse, refused before copying: the
             // cleanup after a failed copy removes the destination.
             if let Ok(dest_meta) = fs::symlink_metadata(&real_dest) {
-                match (meta.is_dir(), dest_meta.is_dir()) {
-                    (true, false) => return Err(libc::ENOTDIR),
-                    (false, true) => return Err(libc::EISDIR),
-                    (true, true) => {
-                        let mut entries = fs::read_dir(&real_dest).map_err(io_errno)?;
-                        if entries.next().is_some() {
-                            return Err(libc::ENOTEMPTY);
-                        }
-                    }
-                    (false, false) => {}
+                if !dest_meta.is_dir() {
+                    return Err(libc::ENOTDIR);
+                }
+                let mut entries = fs::read_dir(&real_dest).map_err(io_errno)?;
+                if entries.next().is_some() {
+                    return Err(libc::ENOTEMPTY);
                 }
             }
             let mut hooks = RenameHooks {
@@ -919,6 +997,9 @@ impl EncFs {
         // Legacy targets don't depend on the link's path, so a plain rename works.
         // External IV chaining only affects file headers, which symlinks lack.
         if meta.is_symlink() && self.config.symlink_target_depends_on_path() {
+            if real_source == real_dest {
+                return Ok(());
+            }
             let dest_entry = NewEntry::from_path(real_dest, dest_iv)?;
             self.recreate_symlink(&real_source, &dest_entry, source_iv, &meta)?;
 
@@ -1002,19 +1083,17 @@ impl EncFs {
         self.record_backing("new_path", &dest.real_path);
 
         if meta.is_file() && self.config.file_contents_depend_on_path() {
-            // A copy rather than rename + in-place header rewrite: the copy
-            // leaves the source readable if we die partway.
-            if let Err(e) = self.copy_file_with_header_rewrite(real_source, &dest, source_iv, meta)
-            {
-                let _ = dest.unlink();
-                return Err(e);
-            }
-            fs::remove_file(real_source).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
-            self.forget_removed_inodes(&[removed_inode(meta)]);
-            return Ok(());
+            return self.rename_file_by_copy(real_source, source_iv, &dest, meta);
         }
 
         if meta.is_symlink() && self.config.symlink_target_depends_on_path() {
+            if let Ok(st) = dest.lstat() {
+                #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+                let dest_key = (st.st_dev as u64, st.st_ino as u64);
+                if dest_key == (meta.dev(), meta.ino()) {
+                    return Ok(());
+                }
+            }
             self.recreate_symlink(real_source, &dest, source_iv, meta)?;
             fs::remove_file(real_source).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
             self.forget_removed_inodes(&[removed_inode(meta)]);
@@ -1195,19 +1274,105 @@ impl EncFs {
         Recrypt::new(&self.root, &self.config, self.cipher.as_ref())
     }
 
-    /// Copies the file `real_src` (path IV `src_iv`, described by `meta`)
-    /// over `dest`, its contents re-encrypted for the destination's path IV
-    /// (see [`Recrypt::copy_file_contents`]) and written back, with its
-    /// attributes, mode and timestamps. The source is left in place.
+    /// Moves the file `real_source` (path IV `source_iv`, metadata `meta`) to
+    /// `dest` by copying and re-encrypting it into a freshly created file,
+    /// leaving `dest` untouched on any failure and never following a symlink
+    /// at either end.
     #[instrument(level = "trace", skip_all)]
-    fn copy_file_with_header_rewrite(
+    fn rename_file_by_copy(
         &self,
-        real_src: &Path,
+        real_source: &Path,
+        source_iv: u64,
         dest: &NewEntry,
-        src_iv: u64,
         meta: &fs::Metadata,
     ) -> OpResult {
-        self.copy_file_contents_locked(real_src, dest, src_iv)
+        let replaced = match dest.lstat() {
+            Ok(st) => {
+                #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+                let dest_key = (st.st_dev as u64, st.st_ino as u64);
+                if dest_key == (meta.dev(), meta.ino()) {
+                    // POSIX rename of hard links to the same inode is a no-op.
+                    return Ok(());
+                }
+                #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+                if (st.st_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR {
+                    return Err(libc::EISDIR);
+                }
+                #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+                Some(RemovedInode {
+                    key: dest_key,
+                    is_dir: false,
+                    nlink: st.st_nlink as u64,
+                })
+            }
+            Err(libc::ENOENT) => None,
+            Err(e) => return Err(e),
+        };
+
+        // On a writable reverse mount (`encfsr --write`, which rejects both
+        // `unique_iv` and `directory_iv`), ciphertext is validated on fsync
+        // against the destination filename's IV and non-ciphertext staging names
+        // are rejected with ENOENT.
+        let may_be_reverse_backing = !self.config.unique_iv && !self.config.directory_iv;
+        match dest.stage_file() {
+            Ok(staged) => {
+                self.populate_copied_file(
+                    real_source,
+                    source_iv,
+                    &staged.file,
+                    &staged.real_path,
+                    dest.iv,
+                    meta,
+                )?;
+                self.detach_file_state(&staged.file);
+                staged.place()?;
+            }
+            Err(libc::ENOENT) if may_be_reverse_backing => {
+                match dest.unlink() {
+                    Ok(()) | Err(libc::ENOENT) => {}
+                    Err(e) => return Err(e),
+                }
+                let dst_f = dest.open(libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600)?;
+                if let Err(e) = self.populate_copied_file(
+                    real_source,
+                    source_iv,
+                    &dst_f,
+                    &dest.real_path,
+                    dest.iv,
+                    meta,
+                ) {
+                    drop(dst_f);
+                    let _ = dest.unlink();
+                    return Err(e);
+                }
+                self.detach_file_state(&dst_f);
+            }
+            Err(e) => return Err(e),
+        }
+
+        fs::remove_file(real_source).map_err(io_errno)?;
+        if let Some(replaced) = replaced {
+            self.forget_removed_inodes(&[removed_inode(meta), replaced]);
+        } else {
+            self.forget_removed_inodes(&[removed_inode(meta)]);
+        }
+        Ok(())
+    }
+
+    /// Writes the re-encrypted contents, extended attributes, ownership, mode,
+    /// and timestamps of `real_src` onto the freshly created exclusive file
+    /// `dst_f` at `dst_path`.
+    #[instrument(level = "trace", skip_all)]
+    fn populate_copied_file(
+        &self,
+        real_src: &Path,
+        src_iv: u64,
+        dst_f: &File,
+        dst_path: &Path,
+        dst_iv: u64,
+        meta: &fs::Metadata,
+    ) -> OpResult {
+        self.copy_file_contents_locked(real_src, src_iv, dst_f, dst_iv)
             .map_err(|e| {
                 error!(
                     "rename: copying {:?} failed: {:#}",
@@ -1216,7 +1381,26 @@ impl EncFs {
                 );
                 recrypt::errno(&e)
             })?;
-        self.copy_entry_metadata(real_src, &dest.real_path, meta)
+        copy_backing_xattrs(&self.config, real_src, dst_path)?;
+        if needs_chown((meta.uid(), meta.gid())) {
+            let _ = std::os::unix::fs::fchown(dst_f, Some(meta.uid()), Some(meta.gid()));
+        }
+        passthrough::chmod_fd(dst_f.as_raw_fd(), meta.mode() & 0o7777).map_err(|e| e.raw())?;
+        let _ = passthrough::utimens_fd(
+            dst_f.as_raw_fd(),
+            meta.accessed().ok(),
+            meta.modified().ok(),
+        );
+        Ok(())
+    }
+
+    /// Detaches any cached state for `file`'s `(dev, ino)` so an inode number
+    /// reused from a recently unlinked file starts fresh.
+    #[instrument(level = "trace", skip_all)]
+    fn detach_file_state(&self, file: &File) {
+        if let Ok(meta) = file.metadata() {
+            self.file_states.detach((meta.dev(), meta.ino()));
+        }
     }
 
     /// Gives `real_dst`, a copy of `real_src` that a rename just made, the
@@ -1236,45 +1420,30 @@ impl EncFs {
         Ok(())
     }
 
-    /// Replaces the contents of `dest` with those of the file `real_src`
-    /// (path IV `src_iv`), re-encrypted for `dest`'s path IV, and writes
-    /// them back ([`diriv::write_back`]), so a failure here, including one
-    /// a writable reverse view reports when it validates the data, leaves
+    /// Writes the contents of `real_src` (path IV `src_iv`) into the freshly
+    /// created exclusive file `dst_f`, re-encrypted for `dst_iv`, and writes
+    /// them back ([`diriv::write_back`]), so a failure here — including one
+    /// a writable reverse view reports when it validates the data — leaves
     /// the source the only good copy.
     #[instrument(level = "trace", skip_all)]
     fn copy_file_contents_locked(
         &self,
         real_src: &Path,
-        dest: &NewEntry,
         src_iv: u64,
+        dst_f: &File,
+        dst_iv: u64,
     ) -> anyhow::Result<()> {
-        // Open both ends. The destination is opened without O_TRUNC so
-        // that, as in `open_impl`, it is reset under the lock rather than by
-        // open(2) — otherwise the reset lands on top of an in-flight
-        // read-modify-write by whoever already has it open.
-        let src_f = File::open(real_src)?;
-        let dst_f = dest
-            .open(libc::O_RDWR | libc::O_CREAT, 0o666)
-            .map_err(recrypt::from_errno)?;
+        let src_f = open_regular_nofollow(real_src)?;
 
-        // Serialize against concurrent writes at both ends: a write landing
-        // mid-copy on the source would produce a torn destination block, and
-        // a write to the destination would be silently overwritten by the
-        // body copy.
+        // Hold the source's read lock across the copy so a concurrent write or
+        // truncate on the source doesn't leave a torn destination block. The
+        // destination is a newly created exclusive inode with no other handles.
         let src_state = self.file_states.get(&src_f).map_err(recrypt::from_errno)?;
-        let dst_state = self.file_states.get(&dst_f).map_err(recrypt::from_errno)?;
-        let (_src_guard, mut dst_meta) = lock_source_and_dest(&src_state, &dst_state);
+        let _src_guard = src_state.read();
 
-        // The file IV carries over in a header, so anyone holding the
-        // destination open switches to the copied file's IV. Without one
-        // the IV is the path's, which handles open on the destination
-        // already use.
-        dst_f.set_len(0)?;
-        dst_meta.header_iv = None;
-        dst_meta.header_iv = self
-            .recrypt()
-            .copy_file_contents(&src_f, src_iv, &dst_f, dest.iv)?;
-        diriv::write_back(&dst_f).context("writing back the copy")?;
+        self.recrypt()
+            .copy_file_contents(&src_f, src_iv, dst_f, dst_iv)?;
+        diriv::write_back(dst_f).context("writing back the copy")?;
         Ok(())
     }
 }
@@ -1298,8 +1467,11 @@ impl recrypt::Hooks for RenameHooks<'_> {
         dst: &Path,
         dst_iv: u64,
     ) -> anyhow::Result<()> {
-        let dest = NewEntry::from_path(dst.to_path_buf(), dst_iv).map_err(recrypt::from_errno)?;
-        self.fs.copy_file_contents_locked(src, &dest, src_iv)
+        let dst_f = recrypt::create_file(dst)?;
+        self.fs
+            .copy_file_contents_locked(src, src_iv, &dst_f, dst_iv)?;
+        self.fs.detach_file_state(&dst_f);
+        Ok(())
     }
 
     #[instrument(level = "trace", skip_all)]
@@ -4036,7 +4208,7 @@ impl PathFilesystem for EncFs {
 mod tests {
     use super::{
         EncFs, FILE_STATE_SWEEP_FLOOR, FileHandle, FileState, FileStates, XATTR_READ_GUESS,
-        is_apple_xattr, lock_source_and_dest, read_iv_seed, read_stored_xattr,
+        is_apple_xattr, open_regular_nofollow, read_iv_seed, read_stored_xattr,
     };
     use crate::config::{EncfsConfig, Interface};
     use crate::crypto::file_iv::FileIv;
@@ -4072,9 +4244,11 @@ mod tests {
     fn state_is_recreated_after_last_reference_drops() {
         let states = FileStates::default();
         let first = states.get_by_key((1, 7));
+        let weak = Arc::downgrade(&first);
         drop(first);
+        assert!(weak.upgrade().is_none());
         let second = states.get_by_key((1, 7));
-        assert_eq!(second.key, (1, 7));
+        assert!(Arc::ptr_eq(&second, &states.get_by_key((1, 7))));
     }
 
     #[test]
@@ -4101,41 +4275,6 @@ mod tests {
                 state,
                 &states.get_by_key((2, ino as u64))
             ));
-        }
-    }
-
-    #[test]
-    fn pair_locking_is_deadlock_free_in_both_directions() {
-        let states = FileStates::default();
-        let low = states.get_by_key((1, 1));
-        let high = states.get_by_key((1, 2));
-
-        // Same inode: one lock, taken once. Taking it twice would self-deadlock.
-        {
-            let (src, _dest) = lock_source_and_dest(&low, &low);
-            assert!(src.is_none());
-        }
-
-        // Copies contending in opposite directions over the same pair. An
-        // implementation that locked in argument order rather than key order
-        // would wedge here.
-        let (tx, rx) = std::sync::mpsc::channel();
-        for (first, second) in [(low.clone(), high.clone()), (high.clone(), low.clone())] {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                for _ in 0..5000 {
-                    let (src, dest) = lock_source_and_dest(&first, &second);
-                    assert!(src.is_some());
-                    drop((src, dest));
-                }
-                let _ = tx.send(());
-            });
-        }
-        drop(tx);
-
-        for _ in 0..2 {
-            rx.recv_timeout(std::time::Duration::from_secs(60))
-                .expect("pair locking deadlocked");
         }
     }
 
@@ -4358,7 +4497,7 @@ mod tests {
         let handle = FileHandle {
             file: unsafe { File::from_raw_fd(fds[1]) },
             headerless_iv: FileIv::from_u64(0),
-            state: Arc::new(FileState::new((0, 0))),
+            state: Arc::new(FileState::new()),
             backing_path: PathBuf::new(),
             writable: true,
         };
@@ -4381,7 +4520,7 @@ mod tests {
         vol.fs
             .mkdir_impl(caller(), Path::new("/"), OsStr::new("dir"), 0o755)
             .unwrap();
-        let state = Arc::new(FileState::new((0, 0)));
+        let state = Arc::new(FileState::new());
         let node = || PathNodeRef::new(Some(dir), &state);
         let caller = test_caller();
         assert!(vol.fs.fsyncdir(node(), &(), false, &caller).is_ok());
@@ -5188,10 +5327,10 @@ mod tests {
         let (layer, pending) = crate::telemetry::deferred_layer(endpoint, &level);
         let stderr = Captured::default();
         let writer = stderr.clone();
-        let subscriber = crate::logging_subscriber_to(
+        let subscriber = crate::logging_subscriber_with_telemetry_to(
             &level,
             layer,
-            Some(pending.exporting.clone()),
+            pending.exporting.clone(),
             move || writer.clone(),
             false,
         );
@@ -5462,7 +5601,7 @@ mod tests {
         let level = crate::LogLevel::without_env(false);
         let (layer, pending) = crate::telemetry::deferred_layer(endpoint, &level);
         let exporting = pending.exporting.clone();
-        let subscriber = crate::logging_subscriber(&level, layer, Some(exporting));
+        let subscriber = crate::logging_subscriber_with_telemetry(&level, layer, exporting);
         tracing::subscriber::with_default(subscriber, || {
             let fs = &vol.fs;
             fs.mkdir(
@@ -5959,5 +6098,49 @@ mod tests {
             (before.ctime(), before.ctime_nsec()),
             "an identical copy rewrote attributes"
         );
+    }
+
+    #[test]
+    fn create_refuses_planted_backing_symlink() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let vol = DirIvVolume::new("create_symlink_nofollow");
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (real_link, _) = vol.fs.encrypt_path(Path::new("/link")).unwrap();
+        std::os::unix::fs::symlink(&victim, &real_link).unwrap();
+
+        let result = vol
+            .fs
+            .create_impl(caller(), Path::new("/"), OsStr::new("link"), 0o644, 0);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(
+            std::fs::symlink_metadata(&victim).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert!(
+            std::fs::symlink_metadata(&real_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn open_regular_nofollow_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        let subdir = dir.path().join("subdir");
+        std::fs::write(&target, b"secret").unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(open_regular_nofollow(&link).is_err());
+        assert!(open_regular_nofollow(&subdir).is_err());
+        assert!(open_regular_nofollow(&target).is_ok());
     }
 }

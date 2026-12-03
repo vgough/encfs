@@ -3,7 +3,7 @@
 use crate::idle_lock::TRANSITION_EVENT;
 use std::ffi::{CString, c_char};
 use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::filter::{LevelFilter, filter_fn};
 use tracing_subscriber::fmt::format::{DefaultFields, FormatFields, Writer};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
@@ -20,10 +20,14 @@ unsafe extern "C" {
 }
 
 pub(crate) fn layer<S: Subscriber + for<'span> LookupSpan<'span>>() -> impl Layer<S> {
-    ConsoleLog.with_filter(filter_fn(|metadata| {
-        metadata.is_event()
-            && (*metadata.level() <= Level::WARN || metadata.name() == TRANSITION_EVENT)
-    }))
+    ConsoleLog.with_filter(
+        filter_fn(|metadata| {
+            metadata.is_event()
+                && (*metadata.level() <= Level::WARN
+                    || (*metadata.level() <= Level::INFO && metadata.name() == TRANSITION_EVENT))
+        })
+        .with_max_level_hint(LevelFilter::INFO),
+    )
 }
 
 struct ConsoleLog;

@@ -31,8 +31,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 /// Trace mode (`--trace`) additionally enables TRACE-level spans and events.
 pub fn init_logging(verbose: bool, trace: bool) {
     use tracing_subscriber::util::SubscriberInitExt;
-    let identity = tracing_subscriber::layer::Identity::new();
-    logging_subscriber(&LogLevel::from_env(verbose, trace), identity, None).init();
+    logging_subscriber(&LogLevel::from_env(verbose, trace)).init();
 }
 
 /// [`init_logging`], with places for exporting operation spans and log
@@ -51,7 +50,7 @@ pub fn init_logging_with_telemetry(
     use tracing_subscriber::util::SubscriberInitExt;
     let level = LogLevel::from_env(verbose, trace);
     let (exporter, pending) = telemetry::deferred_layer(endpoint, &level);
-    logging_subscriber(&level, exporter, Some(pending.exporting.clone())).init();
+    logging_subscriber_with_telemetry(&level, exporter, pending.exporting.clone()).init();
     pending
 }
 
@@ -59,6 +58,7 @@ pub fn init_logging_with_telemetry(
 /// [`telemetry`]), at any level. Leaving out everything else also leaves out
 /// the exporter's own events (and those of its HTTP client), so exporting
 /// never produces more to export.
+#[cfg(feature = "telemetry")]
 fn exported_log_targets() -> tracing_subscriber::filter::Targets {
     use tracing_subscriber::filter::LevelFilter;
     tracing_subscriber::filter::Targets::new()
@@ -118,32 +118,61 @@ impl LogLevel {
     }
 }
 
-/// The CLI subscriber, with `first` directly on the registry, ahead of the
+fn stderr_ansi() -> bool {
+    use std::io::IsTerminal;
+    match std::env::var("RUST_LOG_STYLE").as_deref() {
+        Ok("always") => true,
+        Ok("never") => false,
+        _ => std::io::stderr().is_terminal(),
+    }
+}
+
+/// The CLI subscriber without telemetry: stderr and (on macOS) the unified log
+/// layer, attached directly to a `Registry` with static callsite filtering.
+fn logging_subscriber(level: &LogLevel) -> impl tracing::Subscriber + Send + Sync {
+    logging_subscriber_to(level, std::io::stderr, stderr_ansi())
+}
+
+/// [`logging_subscriber`], writing what would go to stderr to `writer`.
+fn logging_subscriber_to<W>(
+    level: &LogLevel,
+    writer: W,
+    ansi: bool,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    with_local_layers(
+        tracing_subscriber::registry(),
+        level,
+        level.filter(),
+        writer,
+        ansi,
+    )
+}
+
+/// The CLI subscriber with `exporter` directly on the registry, ahead of the
 /// stderr layer and (on macOS) the unified log layer. While `exporting` is
 /// set, the events of [`exported_log_targets`] below WARN are exported
-/// instead of going to stderr. Without it, stderr's filter is static.
-fn logging_subscriber<L>(
+/// instead of going to stderr.
+#[cfg(feature = "telemetry")]
+fn logging_subscriber_with_telemetry<L>(
     level: &LogLevel,
-    first: L,
-    exporting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    exporter: L,
+    exporting: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> impl tracing::Subscriber + Send + Sync
 where
     L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
 {
-    use std::io::IsTerminal;
-    let ansi = match std::env::var("RUST_LOG_STYLE").as_deref() {
-        Ok("always") => true,
-        Ok("never") => false,
-        _ => std::io::stderr().is_terminal(),
-    };
-    logging_subscriber_to(level, first, exporting, std::io::stderr, ansi)
+    logging_subscriber_with_telemetry_to(level, exporter, exporting, std::io::stderr, stderr_ansi())
 }
 
-/// [`logging_subscriber`], writing what would go to stderr to `writer`.
-fn logging_subscriber_to<L, W>(
+/// [`logging_subscriber_with_telemetry`], writing what would go to stderr to `writer`.
+#[cfg(feature = "telemetry")]
+fn logging_subscriber_with_telemetry_to<L, W>(
     level: &LogLevel,
-    first: L,
-    exporting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    exporter: L,
+    exporting: std::sync::Arc<std::sync::atomic::AtomicBool>,
     writer: W,
     ansi: bool,
 ) -> impl tracing::Subscriber + Send + Sync
@@ -153,6 +182,50 @@ where
 {
     use std::sync::atomic::Ordering;
     use tracing_subscriber::filter::{FilterExt, LevelFilter, dynamic_filter_fn};
+    use tracing_subscriber::prelude::*;
+
+    // While exporting, stderr leaves out the events below WARN that are
+    // exported. It keeps warnings and errors, which would otherwise be lost
+    // with a collector that can't be reached or refuses them, and other
+    // crates' events (the exporter's own among them) at the usual level.
+    // Checked for every event and span since it changes while running, so it
+    // is installed only on the telemetry path; `with_max_level_hint(TRACE)`
+    // leaves `level`'s more restrictive hint in place via `cmp::min`.
+    let exported = exported_log_targets();
+    let local = dynamic_filter_fn(move |metadata, _| {
+        !exporting.load(Ordering::Relaxed)
+            || *metadata.level() <= tracing::Level::WARN
+            || !exported.would_enable(metadata.target(), metadata.level())
+    })
+    .with_max_level_hint(LevelFilter::TRACE);
+
+    with_local_layers(
+        tracing_subscriber::registry().with(exporter),
+        level,
+        level.filter().and(local),
+        writer,
+        ansi,
+    )
+}
+
+/// Attaches the stderr `fmt` layer (filtered by `filter`) and, on macOS, the
+/// unified log layer onto `base`.
+fn with_local_layers<S, F, W>(
+    base: S,
+    level: &LogLevel,
+    filter: F,
+    writer: W,
+    ansi: bool,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    S: tracing::Subscriber
+        + for<'span> tracing_subscriber::registry::LookupSpan<'span>
+        + Send
+        + Sync
+        + 'static,
+    F: tracing_subscriber::layer::Filter<S> + Send + Sync + 'static,
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
     use tracing_subscriber::fmt::format::FmtSpan;
     use tracing_subscriber::prelude::*;
 
@@ -163,30 +236,12 @@ where
     } else {
         FmtSpan::NONE
     };
-    // While exporting, stderr leaves out the events below WARN that are
-    // exported. It keeps warnings and errors, which would otherwise be lost
-    // with a collector that can't be reached or refuses them, and other
-    // crates' events (the exporter's own among them) at the usual level.
-    // Checked for every event and span, since it changes while running (a
-    // plain `filter_fn` verdict would be cached per callsite), so only
-    // where export can run: `None` lets every callsite's verdict be cached.
-    // It never enables more than `level` does, so its hint leaves `level`'s
-    // in place.
-    let local = exporting.map(|exporting| {
-        let exported = exported_log_targets();
-        dynamic_filter_fn(move |metadata, _| {
-            !exporting.load(Ordering::Relaxed)
-                || *metadata.level() <= tracing::Level::WARN
-                || !exported.would_enable(metadata.target(), metadata.level())
-        })
-        .with_max_level_hint(LevelFilter::TRACE)
-    });
     let stderr = tracing_subscriber::fmt::layer()
         .with_writer(writer)
         .with_ansi(ansi)
         .with_span_events(span_events)
-        .with_filter(level.filter().and(local));
-    let subscriber = tracing_subscriber::registry().with(first).with(stderr);
+        .with_filter(filter);
+    let subscriber = base.with(stderr);
     #[cfg(target_os = "macos")]
     let subscriber = subscriber.with(console_log::layer());
     subscriber
@@ -490,13 +545,7 @@ mod tests {
             let mut level = crate::LogLevel::without_env(false);
             level.trace = trace;
             let buf = BufWriter::default();
-            let subscriber = crate::logging_subscriber_to(
-                &level,
-                tracing_subscriber::layer::Identity::new(),
-                None,
-                buf.clone(),
-                false,
-            );
+            let subscriber = crate::logging_subscriber_to(&level, buf.clone(), false);
             tracing::subscriber::with_default(subscriber, traced_helper);
             String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
         };
@@ -513,5 +562,149 @@ mod tests {
             with_trace.contains("traced_helper") && with_trace.contains("inside traced helper"),
             "missing trace output when enabled: {with_trace}"
         );
+    }
+
+    struct CaptureMeta(
+        std::sync::Arc<std::sync::Mutex<Option<&'static tracing::Metadata<'static>>>>,
+    );
+
+    impl CaptureMeta {
+        fn capture(emit: impl FnOnce()) -> &'static tracing::Metadata<'static> {
+            let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+            tracing::subscriber::with_default(Self(captured.clone()), emit);
+            captured
+                .lock()
+                .unwrap()
+                .expect("callsite metadata captured")
+        }
+    }
+
+    impl tracing::Subscriber for CaptureMeta {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+
+        fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            *self.0.lock().unwrap() = Some(span.metadata());
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            *self.0.lock().unwrap() = Some(event.metadata());
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn probe_metadatas() -> (
+        &'static tracing::Metadata<'static>,
+        &'static tracing::Metadata<'static>,
+        &'static tracing::Metadata<'static>,
+        &'static tracing::Metadata<'static>,
+    ) {
+        let debug_span = CaptureMeta::capture(|| {
+            let _ = tracing::debug_span!(target: env!("CARGO_CRATE_NAME"), "probe_debug");
+        });
+        let trace_span = CaptureMeta::capture(|| {
+            let _ = tracing::trace_span!(target: env!("CARGO_CRATE_NAME"), "probe_trace");
+        });
+        let info_event = CaptureMeta::capture(|| {
+            tracing::info!(target: env!("CARGO_CRATE_NAME"), "probe_info");
+        });
+        let transition_event = CaptureMeta::capture(|| {
+            tracing::info!(
+                name: crate::idle_lock::TRANSITION_EVENT,
+                target: env!("CARGO_CRATE_NAME"),
+                "probe_transition"
+            );
+        });
+        (debug_span, trace_span, info_event, transition_event)
+    }
+
+    #[test]
+    fn default_subscriber_disables_debug_and_trace_callsites() {
+        use tracing::Subscriber;
+        use tracing::level_filters::LevelFilter;
+
+        let (debug_span, trace_span, info_event, transition_event) = probe_metadatas();
+
+        let buf = crate::test_support::Captured::default();
+        let writer = buf.clone();
+        let default_sub = crate::logging_subscriber_to(
+            &crate::LogLevel::without_env(false),
+            move || writer.clone(),
+            false,
+        );
+        assert_eq!(default_sub.max_level_hint(), Some(LevelFilter::INFO));
+        assert!(default_sub.register_callsite(debug_span).is_never());
+        assert!(default_sub.register_callsite(trace_span).is_never());
+        assert!(!default_sub.register_callsite(info_event).is_never());
+        assert!(!default_sub.register_callsite(transition_event).is_never());
+
+        let writer = buf;
+        let verbose_sub = crate::logging_subscriber_to(
+            &crate::LogLevel::without_env(true),
+            move || writer.clone(),
+            false,
+        );
+        assert_eq!(verbose_sub.max_level_hint(), Some(LevelFilter::DEBUG));
+        assert!(!verbose_sub.register_callsite(debug_span).is_never());
+        assert!(verbose_sub.register_callsite(trace_span).is_never());
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn telemetry_subscriber_disables_trace_callsites_unless_trace_flag_set() {
+        use tracing::Subscriber;
+        use tracing::level_filters::LevelFilter;
+
+        let (debug_span, trace_span, _, _) = probe_metadatas();
+        let endpoint = crate::telemetry::parse_endpoint("http://unused").unwrap();
+
+        let buf = crate::test_support::Captured::default();
+        let writer = buf.clone();
+        let level = crate::LogLevel::without_env(false);
+        let (layer, pending) = crate::telemetry::deferred_layer(endpoint.clone(), &level);
+        let default_sub = crate::logging_subscriber_with_telemetry_to(
+            &level,
+            layer,
+            pending.exporting.clone(),
+            move || writer.clone(),
+            false,
+        );
+        assert_eq!(default_sub.max_level_hint(), Some(LevelFilter::DEBUG));
+        assert!(!default_sub.register_callsite(debug_span).is_never());
+        assert!(default_sub.register_callsite(trace_span).is_never());
+
+        let writer = buf;
+        let mut trace_level = crate::LogLevel::without_env(false);
+        trace_level.trace = true;
+        let (layer, pending) = crate::telemetry::deferred_layer(endpoint, &trace_level);
+        let trace_sub = crate::logging_subscriber_with_telemetry_to(
+            &trace_level,
+            layer,
+            pending.exporting.clone(),
+            move || writer.clone(),
+            false,
+        );
+        assert_eq!(trace_sub.max_level_hint(), Some(LevelFilter::TRACE));
+        assert!(!trace_sub.register_callsite(trace_span).is_never());
     }
 }

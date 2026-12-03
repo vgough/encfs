@@ -238,3 +238,209 @@ fn renaming_onto_a_non_empty_directory_changes_nothing() {
     assert_eq!(vol.read_file("/d/f"), b"f");
     assert_eq!(vol.read_file("/e/g"), b"g");
 }
+
+fn copy_on_rename_configs() -> Vec<(&'static str, EncfsConfig)> {
+    vec![
+        ("v7-diriv", EncfsConfig::standard_v7()),
+        ("v7-chained", v7(|c| c.use_chained_name_iv())),
+        (
+            "v7-headerless-chained",
+            v7(|c| {
+                c.use_chained_name_iv();
+                c.unique_iv = false;
+                c.wide_file_iv = false;
+            }),
+        ),
+        ("v6-paranoia", {
+            let mut c = EncfsConfig::test_default();
+            c.external_iv_chaining = true;
+            c
+        }),
+    ]
+}
+
+fn has_rename_staging_files(dir: &Path) -> bool {
+    fs::read_dir(dir).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".encfs.rename-")
+    })
+}
+
+#[test]
+fn rename_over_planted_backing_symlink_does_not_touch_target() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    for (label, config) in copy_on_rename_configs() {
+        let mut vol = Volume::new(config);
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        fs::write(&victim, b"victim secret key").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+
+        vol.write_file("/src", b"new payload");
+        fs::set_permissions(vol.backing("/src"), fs::Permissions::from_mode(0o644)).unwrap();
+        vol.write_file("/dst", b"old payload");
+
+        let real_dst = vol.backing("/dst");
+        fs::remove_file(&real_dst).unwrap();
+        std::os::unix::fs::symlink(&victim, &real_dst).unwrap();
+
+        vol.rename("/src", "/dst")
+            .unwrap_or_else(|e| panic!("{label}: rename failed: {e}"));
+
+        assert_eq!(fs::read(&victim).unwrap(), b"victim secret key", "{label}");
+        assert_eq!(
+            fs::symlink_metadata(&victim).unwrap().mode() & 0o7777,
+            0o600,
+            "{label}"
+        );
+        let dst_meta = fs::symlink_metadata(&real_dst).unwrap();
+        assert!(
+            dst_meta.file_type().is_file(),
+            "{label}: dst should be a regular file"
+        );
+        assert_eq!(dst_meta.mode() & 0o7777, 0o644, "{label}");
+        assert!(!has_rename_staging_files(&vol.root), "{label}");
+
+        vol.remount();
+        assert_eq!(vol.read_file("/dst"), b"new payload", "{label}");
+    }
+}
+
+#[test]
+fn rename_over_dangling_and_dir_planted_backing_symlinks() {
+    for (label, config) in [
+        ("v7-diriv", EncfsConfig::standard_v7()),
+        ("v7-chained", v7(|c| c.use_chained_name_iv())),
+    ] {
+        let mut vol = Volume::new(config.clone());
+        let outside = tempfile::tempdir().unwrap();
+        let missing = outside.path().join("does-not-exist");
+
+        vol.write_file("/src", b"payload1");
+        let real_dst = vol.backing("/dst");
+        std::os::unix::fs::symlink(&missing, &real_dst).unwrap();
+
+        vol.rename("/src", "/dst")
+            .unwrap_or_else(|e| panic!("{label}: rename over dangling failed: {e}"));
+        assert!(!missing.exists(), "{label}: dangling target created");
+        assert!(
+            fs::symlink_metadata(&real_dst)
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "{label}"
+        );
+        assert!(!has_rename_staging_files(&vol.root), "{label}");
+        vol.remount();
+        assert_eq!(vol.read_file("/dst"), b"payload1", "{label}");
+
+        let mut vol = Volume::new(config);
+        let outside_dir = outside.path().join("dir");
+        fs::create_dir(&outside_dir).unwrap();
+        fs::write(outside_dir.join("keep"), b"untouched").unwrap();
+
+        vol.write_file("/src", b"payload2");
+        let real_dst = vol.backing("/dst");
+        std::os::unix::fs::symlink(&outside_dir, &real_dst).unwrap();
+
+        vol.rename("/src", "/dst")
+            .unwrap_or_else(|e| panic!("{label}: rename over dir symlink failed: {e}"));
+        assert_eq!(
+            fs::read(outside_dir.join("keep")).unwrap(),
+            b"untouched",
+            "{label}"
+        );
+        assert!(
+            fs::symlink_metadata(&real_dst)
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "{label}"
+        );
+        assert!(!has_rename_staging_files(&vol.root), "{label}");
+        vol.remount();
+        assert_eq!(vol.read_file("/dst"), b"payload2", "{label}");
+    }
+}
+
+#[test]
+fn rename_over_readonly_file_legitimate_symlink_dir_and_self() {
+    use std::os::unix::fs::PermissionsExt;
+    use typed_fuse::{PathFilesystem, PathNodeRef};
+
+    for (label, config) in [
+        ("v7-diriv", EncfsConfig::standard_v7()),
+        ("v7-chained", v7(|c| c.use_chained_name_iv())),
+    ] {
+        let mut vol = Volume::new(config);
+
+        // Read-only 0o444 destination is replaced (POSIX rename semantics).
+        vol.write_file("/src", b"fresh");
+        vol.write_file("/ro", b"locked");
+        fs::set_permissions(vol.backing("/ro"), fs::Permissions::from_mode(0o444)).unwrap();
+        vol.rename("/src", "/ro")
+            .unwrap_or_else(|e| panic!("{label}: rename over ro failed: {e}"));
+
+        // Legitimate EncFS symlink destination is replaced by the regular file.
+        vol.write_file("/src2", b"over-link");
+        vol.symlink("/sym", "target");
+        vol.rename("/src2", "/sym")
+            .unwrap_or_else(|e| panic!("{label}: rename over symlink failed: {e}"));
+
+        // Existing directory destination fails with EISDIR and leaves everything intact.
+        vol.write_file("/src3", b"keep-src");
+        vol.mkdir("/dir");
+        assert_eq!(
+            vol.rename("/src3", "/dir"),
+            Err(typed_fuse::Errno::EISDIR),
+            "{label}"
+        );
+        assert!(!has_rename_staging_files(&vol.root), "{label}");
+
+        // Self-rename is a no-op.
+        vol.write_file("/self", b"same-file");
+        vol.rename("/self", "/self")
+            .unwrap_or_else(|e| panic!("{label}: self-rename failed: {e}"));
+
+        // An open handle on the replaced file keeps reading the old contents.
+        vol.write_file("/src4", b"new-bytes");
+        vol.write_file("/dst4", b"old-bytes");
+        let dst_node = common::node(&vol.fs, &vol.root_state, "/dst4", &common::volume::req());
+        let opened = vol
+            .fs
+            .open(dst_node.as_node(), libc::O_RDONLY, &common::volume::req())
+            .unwrap();
+        vol.rename("/src4", "/dst4")
+            .unwrap_or_else(|e| panic!("{label}: rename with open dst failed: {e}"));
+        let old_read = vol
+            .fs
+            .read(
+                PathNodeRef::new(None, dst_node.state()),
+                &opened.handle,
+                0,
+                1024,
+                &common::volume::req(),
+            )
+            .unwrap();
+        assert_eq!(&*old_read, b"old-bytes", "{label}");
+        drop(old_read);
+        vol.fs
+            .release(
+                PathNodeRef::new(None, dst_node.state()),
+                opened.handle,
+                &common::volume::req(),
+            )
+            .unwrap();
+
+        vol.remount();
+        assert_eq!(vol.read_file("/ro"), b"fresh", "{label}");
+        assert_eq!(vol.read_file("/sym"), b"over-link", "{label}");
+        assert_eq!(vol.read_file("/src3"), b"keep-src", "{label}");
+        assert_eq!(vol.read_file("/self"), b"same-file", "{label}");
+        assert_eq!(vol.read_file("/dst4"), b"new-bytes", "{label}");
+    }
+}
