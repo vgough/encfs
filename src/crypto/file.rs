@@ -11,6 +11,7 @@ pub trait ReadAt {
 }
 
 impl<T: FileExt> ReadAt for T {
+    #[tracing::instrument(level = "trace", skip_all)]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         FileExt::read_at(self, buf, offset)
     }
@@ -21,6 +22,7 @@ pub trait WriteAt {
 }
 
 impl<T: FileExt> WriteAt for T {
+    #[tracing::instrument(level = "trace", skip_all)]
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
         FileExt::write_at(self, buf, offset)
     }
@@ -68,6 +70,7 @@ impl FileCodecParams {
 /// header, in order, until it breaks: the block number, the block's bytes,
 /// and whether it is a hole, an all-zero block a volume allowing holes
 /// reads as zeros.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn for_each_block(
     params: &FileCodecParams,
     file: &impl ReadAt,
@@ -103,6 +106,7 @@ pub fn for_each_block(
 /// headerless file whose file IV is its path IV needs when it moves. Holes
 /// stay holes, since a volume allowing them reads them as zeros under any
 /// IV.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn reencrypt_blocks(
     cipher: &dyn Cipher,
     params: &FileCodecParams,
@@ -253,6 +257,7 @@ impl<'a, F: ReadAt> FileDecoder<'a, F> {
     /// 3. Decrypting blocks (handling full vs partial blocks)
     /// 4. Stripping MAC bytes if present
     /// 5. Copying the requested slice of decrypted data to the buffer
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         let layout = BlockLayout::new(self.block_mode, self.block_size, self.block_mac_bytes)?;
         let codec = BlockCodec::new(
@@ -421,6 +426,7 @@ impl<'a, F: ReadAt + WriteAt + FileLen> FileEncoder<'a, F> {
         }
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
         let layout = BlockLayout::new(self.block_mode, self.block_size, self.block_mac_bytes)?;
         let data_block_size = layout.data_size_per_block();
@@ -483,6 +489,7 @@ impl<'a, F: ReadAt + WriteAt + FileLen> FileEncoder<'a, F> {
 
     /// Writes a single block's worth of data at the given logical offset.
     /// The caller must ensure `buf` fits within one block boundary.
+    #[tracing::instrument(level = "trace", skip_all)]
     fn write_at_internal(
         &self,
         buf: &[u8],

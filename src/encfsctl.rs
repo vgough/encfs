@@ -3139,7 +3139,7 @@ impl encfs::fsck::Handler for ShowcruftHandler<'_> {
     }
 
     fn warning(&mut self, path: &Path, error: &anyhow::Error) {
-        fsck::print_warning(path, error);
+        fsck::print_warning(self.rootdir, path, error);
     }
 }
 

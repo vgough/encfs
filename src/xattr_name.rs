@@ -33,11 +33,13 @@ use std::ffi::CStr;
 pub const PREFIX: &str = "user.encfs.";
 
 /// The on-disk name for an encrypted attribute name.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn encode(encrypted_name: &[u8]) -> String {
     format!("{}{}", PREFIX, URL_SAFE_NO_PAD.encode(encrypted_name))
 }
 
 /// Decode the base64 part of a stored name.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn decode(encoded: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(encoded).ok()
 }

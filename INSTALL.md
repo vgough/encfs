@@ -9,7 +9,7 @@ EncFS v2 (from 2026) is implemented in Rust. To build:
 
     cargo build --release
 
-To include OpenTelemetry trace export (`encfs --otel-endpoint <URL>`), which is
+To include OpenTelemetry trace and log export (`encfs --otel-endpoint <URL>`), which is
 off by default because it adds an HTTP client and TLS stack:
 
     cargo build --release --features telemetry

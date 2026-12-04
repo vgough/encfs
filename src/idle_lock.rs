@@ -180,6 +180,7 @@ impl IdleLock {
     /// Decide whether an operation from process `pid` may proceed, recording
     /// activity and prompting for authentication as needed. Returns `EACCES`
     /// when access is refused.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn check(&self, access: Access, pid: u32) -> Result<(), libc::c_int> {
         if access == Access::Probe {
             return Ok(());
@@ -265,6 +266,7 @@ impl IdleLock {
 
     /// Engage the lock now, as if the timeout had passed: data access prompts
     /// again from the next request.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn lock(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.unlocked {
@@ -285,6 +287,7 @@ impl IdleLock {
         !state.unlocked || self.expired(&state, (self.clock)())
     }
 
+    #[tracing::instrument(level = "trace", skip_all)]
     fn is_ignored(&self, pid: u32) -> bool {
         // pid 0 is the kernel itself (e.g. writeback), never the user.
         if pid == 0 {

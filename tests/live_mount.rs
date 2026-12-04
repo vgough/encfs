@@ -1913,6 +1913,162 @@ impl Collector {
         });
         Ok(Self { addr, requests })
     }
+
+    /// Whether the body of a request to `path` contains `needle`.
+    fn received(&self, path: &str, needle: &[u8]) -> bool {
+        let request = format!("POST {path} ");
+        self.requests.lock().unwrap().iter().any(|(line, body)| {
+            line.starts_with(&request) && body.windows(needle.len()).any(|w| w == needle)
+        })
+    }
+
+    /// Each request's line and body size, for failure messages.
+    fn summary(&self) -> Vec<(String, usize)> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(line, body)| (line.clone(), body.len()))
+            .collect()
+    }
+
+    /// Starts `encfs` with `args`, exporting to this collector, mounting
+    /// `backing_root` at `mount_point`, with its stderr in `log`, and gives
+    /// it `cfg`'s password.
+    fn spawn_encfs(
+        &self,
+        args: &[&str],
+        cfg: &live::LiveConfig,
+        backing_root: &Path,
+        mount_point: &Path,
+        log: &Path,
+    ) -> Result<std::process::Child> {
+        let mut encfs = Command::new(env!("CARGO_BIN_EXE_encfs"))
+            .args(args)
+            .arg("-S")
+            .arg("--otel-endpoint")
+            .arg(format!("http://{}", self.addr))
+            .arg(backing_root)
+            .arg(mount_point)
+            .env_remove("RUST_LOG")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(log)?)
+            .spawn()
+            .context("failed to spawn encfs")?;
+        encfs
+            .stdin
+            .take()
+            .context("no stdin")?
+            .write_all(format!("{}\n", cfg.password).as_bytes())?;
+        Ok(encfs)
+    }
+}
+
+/// `-d` with `--otel-endpoint`: debug mode raises the log level but doesn't
+/// change where events go. Export starts before the mount comes up, and from
+/// then on `encfs` and typed-fuse events (the DEBUG ones included) are sent
+/// to the collector's logs endpoint instead of stderr, but for warnings and
+/// errors. Other crates' events, such as the exporter's own at DEBUG, still
+/// reach stderr.
+#[cfg(feature = "telemetry")]
+#[test]
+#[ignore]
+fn live_debug_mount_sends_logs_to_otel_endpoint_not_stderr() -> Result<()> {
+    require_live();
+    if !live_enabled() {
+        return Ok(());
+    }
+    live::ensure_live_ready()?;
+    let _lock = live::live_lock();
+
+    let collector = Collector::start()?;
+    let cfg = load_live_config(live::LiveConfigKind::Standard)?;
+    let backing_root = live::init_backing_root(&cfg)?;
+    let mount_point = unique_temp_dir("encfs_live_otel_logs")?;
+    let log = backing_root.with_extension("stderr");
+
+    let mut encfs = collector.spawn_encfs(&["-d"], &cfg, &backing_root, &mount_point, &log)?;
+
+    let result = (|| -> Result<()> {
+        let start = std::time::Instant::now();
+        while !live::mountinfo_has_mount(&mount_point)? {
+            anyhow::ensure!(
+                encfs.try_wait()?.is_none(),
+                "encfs exited: {}",
+                fs::read_to_string(&log).unwrap_or_default()
+            );
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "mount did not become ready"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        let at_mount = fs::read_to_string(&log)?;
+        fs::write(mount_point.join("logged plaintext.txt"), b"logged")?;
+        assert_eq!(
+            read_all(&mount_point.join("logged plaintext.txt"))?,
+            b"logged"
+        );
+        live::unmount(&mount_point)?;
+
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = encfs.try_wait()? {
+                break status;
+            }
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(15),
+                "encfs did not exit after unmount"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        let at_exit = fs::read_to_string(&log)?;
+        anyhow::ensure!(status.success(), "encfs failed ({status}): {at_exit}");
+        // Before export started, stderr had the startup events, at DEBUG.
+        assert!(at_mount.contains("DEBUG"), "{at_mount}");
+        // The filesystem operations' events and spans went elsewhere.
+        let added = at_exit
+            .strip_prefix(at_mount.as_str())
+            .context("stderr was rewritten")?;
+        let exported: Vec<_> = added
+            .lines()
+            .filter(|line| {
+                let level = line.split_whitespace().nth(1).unwrap_or_default();
+                !matches!(level, "WARN" | "ERROR")
+                    && (line.contains(" encfs:") || line.contains(" typed_fuse"))
+            })
+            .collect();
+        assert!(
+            exported.is_empty(),
+            "logged to stderr while exporting: {exported:#?}"
+        );
+        assert!(!added.contains("logged plaintext"), "{added}");
+
+        // DEBUG events, such as the lookup that found no file to replace.
+        assert!(
+            collector.received("/v1/logs", b"DEBUG"),
+            "no DEBUG log records reached the collector: {:?}",
+            collector.summary()
+        );
+        assert!(collector.received("/v1/traces", b"write"), "no write span");
+        for path in ["/v1/logs", "/v1/traces"] {
+            assert!(
+                !collector.received(path, b"logged plaintext"),
+                "plaintext name exported"
+            );
+        }
+        Ok(())
+    })();
+    if live::mountinfo_has_mount(&mount_point).unwrap_or(false) {
+        let _ = live::unmount(&mount_point);
+    }
+    let _ = encfs.kill();
+    let _ = encfs.wait();
+    let _ = fs::remove_dir_all(&mount_point);
+    let _ = fs::remove_dir_all(&backing_root);
+    let _ = fs::remove_file(&log);
+    result
 }
 
 /// `--otel-endpoint` on a daemonized mount: export starts in the daemon,
@@ -1936,22 +2092,7 @@ fn live_daemon_exports_traces_to_otel_endpoint() -> Result<()> {
     let mount_point = unique_temp_dir("encfs_live_otel")?;
     let log = backing_root.with_extension("stderr");
 
-    let mut encfs = Command::new(env!("CARGO_BIN_EXE_encfs"))
-        .arg("-S")
-        .arg("--otel-endpoint")
-        .arg(format!("http://{}", collector.addr))
-        .arg(&backing_root)
-        .arg(&mount_point)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(fs::File::create(&log)?)
-        .spawn()
-        .context("failed to spawn encfs")?;
-    encfs
-        .stdin
-        .take()
-        .context("no stdin")?
-        .write_all(format!("{}\n", cfg.password).as_bytes())?;
+    let mut encfs = collector.spawn_encfs(&[], &cfg, &backing_root, &mount_point, &log)?;
     // The parent exits once the daemon has started exporting.
     let status = encfs.wait()?;
     anyhow::ensure!(
@@ -1978,32 +2119,15 @@ fn live_daemon_exports_traces_to_otel_endpoint() -> Result<()> {
 
         let start = std::time::Instant::now();
         loop {
-            {
-                let requests = collector.requests.lock().unwrap();
-                let traces: Vec<_> = requests
-                    .iter()
-                    .filter(|(line, _)| line.starts_with("POST /v1/traces "))
-                    .collect();
-                let has = |needle: &[u8]| {
-                    traces
-                        .iter()
-                        .any(|(_, body)| body.windows(needle.len()).any(|w| w == needle))
-                };
-                if has(b"create") && has(b"write") {
-                    assert!(!has(b"traced plaintext"), "plaintext name exported");
-                    return Ok(());
-                }
+            let has = |needle: &[u8]| collector.received("/v1/traces", needle);
+            if has(b"create") && has(b"write") {
+                assert!(!has(b"traced plaintext"), "plaintext name exported");
+                return Ok(());
             }
             anyhow::ensure!(
                 start.elapsed() < Duration::from_secs(15),
                 "no create and write spans reached the collector; requests: {:?}",
-                collector
-                    .requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(line, body)| (line.clone(), body.len()))
-                    .collect::<Vec<_>>()
+                collector.summary()
             );
             thread::sleep(Duration::from_millis(100));
         }

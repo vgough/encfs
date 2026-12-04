@@ -100,6 +100,7 @@ pub fn sidecar_path(dir: &Path) -> PathBuf {
 }
 
 /// Generates fresh random sidecar contents.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn new_sidecar() -> io::Result<Sidecar> {
     let mut bytes = [0u8; SIDECAR_LEN];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
@@ -112,6 +113,7 @@ pub fn new_sidecar() -> io::Result<Sidecar> {
 /// Fails with `NotFound` when there is no sidecar, and `InvalidData` when the
 /// entry is a symlink or anything other than a regular file of exactly
 /// [`SIDECAR_LEN`] bytes.
+#[tracing::instrument(level = "trace", skip_all)]
 fn read_sidecar_with_metadata(dir: &Path) -> io::Result<(Sidecar, fs::Metadata)> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, Error::InvalidSidecar);
     // O_NONBLOCK so a FIFO planted under the name cannot hang the open.
@@ -136,6 +138,7 @@ fn read_sidecar_with_metadata(dir: &Path) -> io::Result<(Sidecar, fs::Metadata)>
     Ok((bytes, metadata))
 }
 
+#[tracing::instrument(level = "trace", skip_all)]
 fn read_exact_at(file: &File, buf: &mut [u8]) -> io::Result<()> {
     file.read_exact_at(buf, 0).map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof {
@@ -147,6 +150,7 @@ fn read_exact_at(file: &File, buf: &mut [u8]) -> io::Result<()> {
 }
 
 /// Reads the sidecar in `dir`. See [`read_sidecar_with_metadata`] for errors.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn read_sidecar(dir: &Path) -> io::Result<Sidecar> {
     read_sidecar_with_metadata(dir).map(|(bytes, _)| bytes)
 }
@@ -155,12 +159,14 @@ pub fn read_sidecar(dir: &Path) -> io::Result<Sidecar> {
 /// `dir` (see [`create_sidecar_in`] and [`sync_sidecar`]). Opening `dir` to
 /// sync it needs read access to it. A complete sidecar that fails to sync is
 /// kept.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn create_sidecar(dir: &Path, bytes: &Sidecar) -> io::Result<()> {
     create_sidecar_owned(dir, bytes, None)
 }
 
 /// As [`create_sidecar`], giving the sidecar `owner` (uid, gid), as far as
 /// this process may, before the sync.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn create_sidecar_owned(
     dir: &Path,
     bytes: &Sidecar,
@@ -179,6 +185,7 @@ pub fn create_sidecar_owned(
 ///
 /// Never replaces an existing entry (`O_EXCL`, `O_NOFOLLOW`), so it fails with
 /// `AlreadyExists` if one is present. A partially written file is removed.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn create_sidecar_in(dir: &File, bytes: &Sidecar) -> io::Result<File> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
     let name = std::ffi::CString::new(SIDECAR_NAME).map_err(io::Error::other)?;
@@ -214,6 +221,7 @@ pub const STAGING_PREFIX: &str = ".encfs.";
 /// directory under. Its sidecar is written and synced there, and only then is
 /// it renamed to its encrypted name, so a crash can't leave a directory under
 /// that name without a complete sidecar.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn staging_name() -> io::Result<OsString> {
     random_name(STAGING_PREFIX)
 }
@@ -247,6 +255,7 @@ pub fn is_staging_name(name: &OsStr) -> bool {
 }
 
 /// The IVs a sidecar's contents yield.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn derive(cipher: &dyn Cipher, bytes: &Sidecar) -> Result<DirIvs, Error> {
     let (name_iv, _reserved) = cipher
         .directory_ivs(bytes)
@@ -275,6 +284,7 @@ fn classify(dir: &Path, err: io::Error) -> Error {
 }
 
 /// Reads and derives the IVs of `dir`, uncached.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn load(cipher: &dyn Cipher, dir: &Path) -> Result<DirIvs, Error> {
     let bytes = read_sidecar(dir).map_err(|e| classify(dir, e))?;
     derive(cipher, &bytes)
@@ -285,6 +295,7 @@ pub fn load(cipher: &dyn Cipher, dir: &Path) -> Result<DirIvs, Error> {
 /// Legacy modes return `path_iv` unchanged (the chain value, or 0 when names
 /// are unchained); directory IV mode reads the directory's sidecar. Together
 /// with [`child_path_iv`] this lets one walk loop serve every mode.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn names_iv(
     config: &EncfsConfig,
     cipher: &dyn Cipher,
@@ -368,6 +379,7 @@ pub type DirId = (u64, u64);
 
 /// The identity of the directory at `dir`, without following a final
 /// symlink.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn dir_id(dir: &Path) -> io::Result<DirId> {
     use std::os::unix::fs::MetadataExt;
     let m = fs::symlink_metadata(dir)?;
@@ -407,6 +419,7 @@ pub struct DirIvCache {
 
 impl DirIvCache {
     /// The cached IVs of `dir`.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn get(&self, dir: &Path) -> Option<CachedDir> {
         self.lock().get(dir).copied()
     }
@@ -414,6 +427,7 @@ impl DirIvCache {
     /// Reads and derives the IVs of `dir`, and caches them. The caller must
     /// keep directory lifecycle changes out while this runs, so the sidecar
     /// and the identity are those of the same directory.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn load(&self, cipher: &dyn Cipher, dir: &Path) -> Result<CachedDir, Error> {
         let ivs = load(cipher, dir)?;
         let id = dir_id(dir).map_err(Error::NoDirectory)?;
@@ -434,6 +448,7 @@ impl DirIvCache {
     }
 
     /// Drops the entry for `dir` if it still describes the directory `id`.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn forget_if(&self, dir: &Path, id: DirId) {
         let mut entries = self.lock();
         if entries.get(dir).is_some_and(|entry| entry.id == id) {
@@ -442,12 +457,14 @@ impl DirIvCache {
     }
 
     /// Drops the entries for `dir` and everything below it.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn forget_tree(&self, dir: &Path) {
         self.lock().retain(|path, _| !path.starts_with(dir));
     }
 
     /// Moves the entries for `from` and everything below it to the same
     /// place under `to`, replacing whatever was cached under `to`.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn rename_tree(&self, from: &Path, to: &Path) {
         let mut entries = self.lock();
         let moved: Vec<_> = entries

@@ -16,6 +16,7 @@ use crate::conflict::{Notes, Probe, default_candidate, sorted_entries};
 use crate::crypto::cipher::Cipher;
 use crate::crypto::file_iv::FileIv;
 use crate::diriv;
+use crate::fs::backing_name;
 use crate::recrypt::{Hooks, Recrypt, remove_entry, sync_dir};
 use anyhow::{Context, Result, anyhow, bail};
 use std::cell::RefCell;
@@ -386,7 +387,13 @@ impl<'a> Fsck<'a> {
     }
 
     fn probe(&self) -> Probe<'_> {
-        Probe::new(self.config, self.cipher, &self.notes)
+        Probe::new(&self.root, self.config, self.cipher, &self.notes)
+    }
+
+    /// How errors name the backing path `path`: relative to the root, as
+    /// [`backing_name`] gives it.
+    fn name(&self, path: &Path) -> PathBuf {
+        backing_name(&self.root, path)
     }
 
     /// Records a problem that didn't stop the check, once per path.
@@ -507,7 +514,7 @@ impl<'a> Fsck<'a> {
 
     fn decodable_subdirs(&self, dir: &Path, names_iv: u64) -> Result<Vec<Subdir>> {
         let mut out = Vec::new();
-        for entry in sorted_entries(dir)? {
+        for entry in sorted_entries(&self.root, dir)? {
             match entry.file_type() {
                 Ok(t) if t.is_dir() => {}
                 Ok(_) => continue,
@@ -534,7 +541,7 @@ impl<'a> Fsck<'a> {
         plain_dir: &Path,
         names_iv: u64,
     ) -> Result<(Vec<Finding>, Vec<Subdir>)> {
-        let entries = sorted_entries(dir)?;
+        let entries = sorted_entries(&self.root, dir)?;
         self.stats.entries += entries.len();
 
         let mut plain_names = HashSet::new();
@@ -750,7 +757,7 @@ impl<'a> Fsck<'a> {
         }
         let path = finding.path();
         if self.is_live_config(&path, &fs::symlink_metadata(&path)?) {
-            bail!("{} is the config file in use", path.display());
+            bail!("{} is the config file in use", self.name(&path).display());
         }
         let choices = finding.choices();
         match action {
@@ -805,7 +812,7 @@ impl<'a> Fsck<'a> {
     /// Syncs `dir`, noting a failure: what was just done in it may not
     /// survive a crash.
     fn sync_dir_noting(&self, dir: &Path) {
-        if let Err(e) = sync_dir(dir) {
+        if let Err(e) = sync_dir(&self.root, dir) {
             self.note(dir, e);
         }
     }
@@ -830,9 +837,9 @@ impl<'a> Fsck<'a> {
         let src = dir.join(name);
         let dst = dir.join(new_name);
         let meta = fs::symlink_metadata(&src)?;
-        let recrypt = Recrypt::new(self.config, self.cipher);
+        let recrypt = Recrypt::new(&self.root, self.config, self.cipher);
         if src_iv == dst_iv || !recrypt.depends_on_path(&meta) {
-            rename_noreplace(&src, &dst)?;
+            self.rename_noreplace(&src, &dst)?;
             self.sync_dir_noting(dir);
             return Ok(());
         }
@@ -846,19 +853,21 @@ impl<'a> Fsck<'a> {
                 &meta,
                 &mut NoteHooks(&self.notes),
             )
-            .and_then(|()| rename_noreplace(&temp, &dst))
-            .and_then(|()| sync_dir(dir));
+            .and_then(|()| self.rename_noreplace(&temp, &dst))
+            .and_then(|()| sync_dir(&self.root, dir));
         if let Err(e) = built {
             let _ = remove_entry(&temp);
             return Err(e);
         }
 
         let aside = temp_path(dir)?;
-        let removed = rename_noreplace(&src, &aside)
-            .with_context(|| format!("moving the source aside to {}", aside.display()))
+        let aside_name = || self.name(&aside);
+        let removed = self
+            .rename_noreplace(&src, &aside)
+            .with_context(|| format!("moving the source aside to {}", aside_name().display()))
             .and_then(|()| {
                 remove_entry(&aside)
-                    .with_context(|| format!("removing the source, now {}", aside.display()))
+                    .with_context(|| format!("removing the source, now {}", aside_name().display()))
             });
         if let Err(e) = removed {
             self.note(
@@ -869,25 +878,30 @@ impl<'a> Fsck<'a> {
         self.sync_dir_noting(dir);
         Ok(())
     }
-}
 
-/// `rename(2)` that fails rather than replace `dst`.
-fn rename_noreplace(src: &Path, dst: &Path) -> Result<()> {
-    let from = CString::new(src.as_os_str().as_bytes())?;
-    let to = CString::new(dst.as_os_str().as_bytes())?;
-    match passthrough::rename_noreplace_at(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to) {
-        Ok(true) => Ok(()),
-        // No atomic form here. Nothing else writes the tree while fsck
-        // runs, so a check first is enough.
-        Ok(false) => {
-            if fs::symlink_metadata(dst).is_ok() {
-                bail!("{} already exists", dst.display());
+    /// `rename(2)` that fails rather than replace `dst`.
+    fn rename_noreplace(&self, src: &Path, dst: &Path) -> Result<()> {
+        let from = CString::new(src.as_os_str().as_bytes())?;
+        let to = CString::new(dst.as_os_str().as_bytes())?;
+        match passthrough::rename_noreplace_at(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to) {
+            Ok(true) => Ok(()),
+            // No atomic form here. Nothing else writes the tree while fsck
+            // runs, so a check first is enough.
+            Ok(false) => {
+                if fs::symlink_metadata(dst).is_ok() {
+                    bail!("{} already exists", self.name(dst).display());
+                }
+                fs::rename(src, dst)?;
+                Ok(())
             }
-            fs::rename(src, dst)?;
-            Ok(())
+            Err(e) => Err(anyhow!(io::Error::from_raw_os_error(e.raw()))).with_context(|| {
+                format!(
+                    "renaming {} to {}",
+                    self.name(src).display(),
+                    self.name(dst).display()
+                )
+            }),
         }
-        Err(e) => Err(anyhow!(io::Error::from_raw_os_error(e.raw())))
-            .with_context(|| format!("renaming {} to {}", src.display(), dst.display())),
     }
 }
 

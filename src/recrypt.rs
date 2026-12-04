@@ -4,7 +4,9 @@
 //! [`EncfsConfig::children_depend_on_path`] and
 //! [`EncfsConfig::symlink_target_depends_on_path`]). Forward-mode rename
 //! and `encfsctl fsck` (ADR 0007) both build their copies here, on backing
-//! paths alone; [`Hooks`] carries what differs between them.
+//! paths alone; [`Hooks`] carries what differs between them. Errors name
+//! backing paths relative to the volume root ([`crate::fs::backing_name`]),
+//! so they can be logged or shown as they are.
 //!
 //! A copy never removes its source. Every file it writes, and every
 //! directory it builds once its entries are in place, is synced through
@@ -17,6 +19,7 @@ use crate::crypto::cipher::Cipher;
 use crate::crypto::file::reencrypt_blocks;
 use crate::crypto::file_iv::FileIv;
 use crate::diriv;
+use crate::fs::backing_name;
 use crate::symlink_target;
 use anyhow::{Context, Result, bail};
 use std::cell::RefCell;
@@ -25,8 +28,8 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use typed_fuse::passthrough;
 
 /// What the caller of [`Recrypt::copy_tree`] adds around the copy.
@@ -42,7 +45,7 @@ pub trait Hooks {
         dst: &Path,
         dst_iv: u64,
     ) -> Result<()> {
-        let input = File::open(src)?;
+        let input = crate::fs::open_regular_nofollow(src)?;
         let output = create_file(dst)?;
         r.copy_file_contents(&input, src_iv, &output, dst_iv)?;
         self.sync(&output)
@@ -64,19 +67,30 @@ pub trait Hooks {
     fn warning(&mut self, path: &Path, error: &anyhow::Error);
 }
 
-/// Re-encrypting copies for one volume.
+/// Re-encrypting copies for the volume at `root`.
 pub struct Recrypt<'a> {
+    root: &'a Path,
     config: &'a EncfsConfig,
     cipher: &'a dyn Cipher,
 }
 
 impl<'a> Recrypt<'a> {
-    pub fn new(config: &'a EncfsConfig, cipher: &'a dyn Cipher) -> Self {
-        Self { config, cipher }
+    pub fn new(root: &'a Path, config: &'a EncfsConfig, cipher: &'a dyn Cipher) -> Self {
+        Self {
+            root,
+            config,
+            cipher,
+        }
+    }
+
+    /// How errors name the backing path `path`: relative to the root.
+    fn name(&self, path: &Path) -> PathBuf {
+        backing_name(self.root, path)
     }
 
     /// Whether moving the entry `meta` describes to a new path IV changes
     /// its stored bytes, or those of anything below it.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn depends_on_path(&self, meta: &fs::Metadata) -> bool {
         let t = meta.file_type();
         if t.is_file() {
@@ -95,6 +109,7 @@ impl<'a> Recrypt<'a> {
     /// header, only the header is re-encrypted: the blocks depend on the
     /// file IV, which carries over. Without one every block is
     /// re-encrypted. Returns the file IV `dst`'s header holds.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn copy_file_contents(
         &self,
         src: &File,
@@ -135,6 +150,7 @@ impl<'a> Recrypt<'a> {
 
     /// The stored target of a symlink at path IV `dst_iv` that points
     /// where `stored`, stored for path IV `src_iv`, does.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn symlink_target(&self, stored: &[u8], src_iv: u64, dst_iv: u64) -> Result<Vec<u8>> {
         if !self.config.symlink_target_depends_on_path() || src_iv == dst_iv {
             return Ok(stored.to_vec());
@@ -149,6 +165,7 @@ impl<'a> Recrypt<'a> {
     /// backing filesystem allows it. Mode, timestamps and the attributes a
     /// mount shows carry over. `dst` may be an existing empty directory
     /// when `src` is a directory.
+    #[tracing::instrument(level = "trace", skip_all)]
     pub fn copy_tree(
         &self,
         src: &Path,
@@ -168,8 +185,8 @@ impl<'a> Recrypt<'a> {
             std::os::unix::fs::symlink(OsStr::from_bytes(&target), dst)?;
             self.finish(src, dst, meta, hooks)
         } else if t.is_dir() && self.config.children_depend_on_path() {
-            create_dir(dst)?;
-            let children = sorted_entries(src)?;
+            self.create_dir(dst)?;
+            let children = sorted_entries(self.root, src)?;
             // The decodable names, wanted only once a name doesn't decode.
             let mut plain_names = None;
             for entry in &children {
@@ -215,6 +232,7 @@ impl<'a> Recrypt<'a> {
 
     /// The plaintext names of `entries`, children of a directory whose
     /// names IV is `names_iv`, that decode.
+    #[tracing::instrument(level = "trace", skip_all)]
     fn decodable_names(&self, entries: &[fs::DirEntry], names_iv: u64) -> HashSet<Vec<u8>> {
         entries
             .iter()
@@ -232,6 +250,7 @@ impl<'a> Recrypt<'a> {
     /// then renamed along with the directory (its base re-encrypted, its
     /// suffix kept) so it stays recoverable under the new path. A conflict
     /// copy whose base is uncertain keeps its old name, with a warning.
+    #[tracing::instrument(level = "trace", skip_all)]
     fn conflict_base(
         &self,
         dir: &Path,
@@ -242,7 +261,7 @@ impl<'a> Recrypt<'a> {
         hooks: &mut dyn Hooks,
     ) -> Option<Candidate> {
         let notes = RefCell::new(Vec::new());
-        let base = Probe::new(self.config, self.cipher, &notes).default_conflict_base(
+        let base = Probe::new(self.root, self.config, self.cipher, &notes).default_conflict_base(
             dir,
             names_iv,
             name,
@@ -267,6 +286,7 @@ impl<'a> Recrypt<'a> {
     /// Copies `src` to `dst` as it is, names and bytes: a hard link for
     /// anything but a directory or symlink where the backing filesystem
     /// allows one, a byte copy otherwise.
+    #[tracing::instrument(level = "trace", skip_all)]
     fn copy_raw(
         &self,
         src: &Path,
@@ -280,8 +300,8 @@ impl<'a> Recrypt<'a> {
             return self.finish(src, dst, meta, hooks);
         }
         if t.is_dir() {
-            create_dir(dst)?;
-            for entry in sorted_entries(src)? {
+            self.create_dir(dst)?;
+            for entry in sorted_entries(self.root, src)? {
                 let name = entry.file_name();
                 self.copy_raw(
                     &src.join(&name),
@@ -297,14 +317,14 @@ impl<'a> Recrypt<'a> {
             // The same inode, with its attributes, mode and times.
             Ok(()) => return Ok(()),
             Err(e) if !link_unsupported(&e) => {
-                return Err(e).with_context(|| format!("linking {}", dst.display()));
+                return Err(e).with_context(|| format!("linking {}", self.name(dst).display()));
             }
             Err(_) => {}
         }
         if !t.is_file() {
-            bail!("can't copy {}", src.display());
+            bail!("can't copy {}", self.name(src).display());
         }
-        let mut input = File::open(src)?;
+        let mut input = crate::fs::open_regular_nofollow(src)?;
         let output = create_file(dst)?;
         io::copy(&mut input, &mut &output)?;
         hooks.sync(&output)?;
@@ -313,6 +333,7 @@ impl<'a> Recrypt<'a> {
 
     /// Gives the new inode `dst` the attributes, mode and timestamps of
     /// `src`, and tells `hooks` about both.
+    #[tracing::instrument(level = "trace", skip_all)]
     fn finish(
         &self,
         src: &Path,
@@ -320,24 +341,49 @@ impl<'a> Recrypt<'a> {
         meta: &fs::Metadata,
         hooks: &mut dyn Hooks,
     ) -> Result<()> {
-        copy_metadata(self.config, src, dst, meta)?;
+        copy_metadata(self.config, src, dst, meta)
+            .with_context(|| format!("copying metadata to {}", self.name(dst).display()))?;
         hooks.finished(meta, dst);
         Ok(())
     }
 
     /// Syncs the directory `dir` of the copy, so its entries are durable.
+    #[tracing::instrument(level = "trace", skip_all)]
     fn sync_dir(&self, dir: &Path, hooks: &mut dyn Hooks) -> Result<()> {
-        let d =
-            diriv::open_dir_to_sync(dir).with_context(|| format!("opening {}", dir.display()))?;
+        let name = || self.name(dir);
+        let d = diriv::open_dir_to_sync(dir)
+            .with_context(|| format!("opening {}", name().display()))?;
         hooks
             .sync(&d)
-            .with_context(|| format!("syncing {}", dir.display()))
+            .with_context(|| format!("syncing {}", name().display()))
+    }
+
+    /// Creates the directory `dst` for a copy, private until the copy is
+    /// finished, or takes over an existing empty one (a rename may replace
+    /// it).
+    #[tracing::instrument(level = "trace", skip_all)]
+    fn create_dir(&self, dst: &Path) -> Result<()> {
+        match fs::create_dir(dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(dst)?.is_dir() || fs::read_dir(dst)?.next().is_some() {
+                    return Err(from_errno(libc::ENOTEMPTY))
+                        .with_context(|| format!("{} is in the way", self.name(dst).display()));
+                }
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating {}", self.name(dst).display()));
+            }
+        }
+        crate::fs::chmod_nofollow(dst, 0o700).map_err(from_errno)?;
+        Ok(())
     }
 }
 
 /// Gives `dst` the attributes a mount shows of `src` (see
 /// [`crate::fs::copy_backing_xattrs`]), then `meta`'s mode and timestamps.
 /// The attributes go first, while `dst` is still writable.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn copy_metadata(
     config: &EncfsConfig,
     src: &Path,
@@ -346,9 +392,9 @@ pub fn copy_metadata(
 ) -> Result<()> {
     crate::fs::copy_backing_xattrs(config, src, dst)
         .map_err(from_errno)
-        .with_context(|| format!("copying extended attributes to {}", dst.display()))?;
+        .context("copying extended attributes")?;
     if !meta.file_type().is_symlink() {
-        fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        crate::fs::chmod_nofollow(dst, meta.mode() & 0o7777).map_err(from_errno)?;
     }
     let _ = passthrough::utimens_path(dst, meta.accessed().ok(), meta.modified().ok());
     Ok(())
@@ -378,44 +424,86 @@ fn link_unsupported(e: &io::Error) -> bool {
 }
 
 /// Creates the file `dst` for a copy, private until the copy is finished.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn create_file(dst: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(dst)
 }
 
-/// Creates the directory `dst` for a copy, private until the copy is
-/// finished, or takes over an existing empty one (a rename may replace it).
-fn create_dir(dst: &Path) -> Result<()> {
-    match fs::create_dir(dst) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(dst)?.is_dir() || fs::read_dir(dst)?.next().is_some() {
-                return Err(from_errno(libc::ENOTEMPTY))
-                    .with_context(|| format!("{} is in the way", dst.display()));
-            }
-        }
-        Err(e) => return Err(e).with_context(|| format!("creating {}", dst.display())),
-    }
-    fs::set_permissions(dst, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-/// `fsync` of a directory, so the entries just made in it are durable.
-pub fn sync_dir(dir: &Path) -> Result<()> {
-    let d = diriv::open_dir_to_sync(dir).with_context(|| format!("opening {}", dir.display()))?;
-    diriv::sync_file(&d, false).with_context(|| format!("syncing {}", dir.display()))?;
+/// `fsync` of a directory, so the entries just made in it are durable. An
+/// error names `dir` relative to the volume `root`.
+#[tracing::instrument(level = "trace", skip_all)]
+pub fn sync_dir(root: &Path, dir: &Path) -> Result<()> {
+    let name = || backing_name(root, dir);
+    let d =
+        diriv::open_dir_to_sync(dir).with_context(|| format!("opening {}", name().display()))?;
+    diriv::sync_file(&d, false).with_context(|| format!("syncing {}", name().display()))?;
     Ok(())
 }
 
 /// Removes the entry at `path`, a whole tree for a directory.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn remove_entry(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path)?.is_dir() {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Errors name backing paths relative to the volume root, so they can
+    /// be logged or shown as they are.
+    #[test]
+    fn errors_name_paths_relative_to_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let missing = root.join("a").join("missing");
+        let texts = [
+            format!("{:#}", sync_dir(root, &missing).unwrap_err()),
+            format!(
+                "{:#}",
+                sorted_entries(root, &missing).map(|_| ()).unwrap_err()
+            ),
+        ];
+        for text in texts {
+            assert!(text.contains(" /a/missing: "), "{text}");
+            assert!(!text.contains(&*root.to_string_lossy()), "{text}");
+        }
+    }
+
+    #[test]
+    fn copy_metadata_does_not_follow_dst_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let target = dir.path().join("target");
+        let dst = dir.path().join("dst");
+
+        fs::write(&src, b"source").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&target, b"target").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &dst).unwrap();
+
+        let src_meta = fs::symlink_metadata(&src).unwrap();
+        let res = copy_metadata(&EncfsConfig::standard_v7(), &src, &dst, &src_meta);
+        if cfg!(target_os = "linux") {
+            assert_eq!(errno(&res.unwrap_err()), libc::EOPNOTSUPP);
+        } else {
+            res.unwrap();
+        }
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().mode() & 0o7777,
+            0o600
+        );
     }
 }

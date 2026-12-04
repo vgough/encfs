@@ -8,7 +8,7 @@ This document provides comprehensive information for AI agents working in the En
 
 - **Language**: Rust (Edition 2024)
 - **Primary Goal**: Read/write compatibility with legacy EncFS filesystems
-- **Status**: Beta (v2.0.0-beta.12) - functional for read/write but still maturing
+- **Status**: Beta (v2.0.0-beta.13) - functional for read/write but still maturing
 
 ### Key Characteristics
 - Encrypts individual files (not block devices)
@@ -366,7 +366,12 @@ The `EncfsConfig::validate()` method (`src/config.rs`) enforces:
 - `-d` flag sets debug + foreground mode
 - Logs and spans name entries by backing (encrypted) path only. Never log a
   plaintext name, path, symlink target, xattr name or value, or file data;
-  `encfsctl decode` recovers names when needed.
+  `encfsctl decode` recovers names when needed. Name a backing path
+  relative to the volume root (`fs::backing_name`, as spans do; in
+  `EncFs`, `EncFs::backing_name`), in log messages and in error text alike:
+  `Recrypt`, conflict `Probe` and `Fsck` take the root for that, so their
+  error chains can be logged as they are. Never log `real_path` or
+  `self.root` as is.
 - Every `PathFilesystem` operation in `EncFs` runs in a
   `#[instrument(level = "debug", skip_all, fields(...), err(level = "debug"))]`
   span. Path-based operations declare `path = Empty` (and `new_path` for
@@ -385,16 +390,33 @@ The `EncfsConfig::validate()` method (`src/config.rs`) enforces:
 - `ReverseFs` has no tracing.
 - `encfs --otel-endpoint <URL>` (only in builds with the `telemetry` Cargo
   feature, off by default; `src/telemetry.rs`) exports these operation spans
-  to an OpenTelemetry collector over OTLP/HTTP, with the events inside them
-  as span events; events outside spans are not exported. The spans leave the
-  host there, so the backing-path-only rule above is what keeps plaintext
-  local. The exporting layer has its own fixed filter (`encfs` targets at
-  DEBUG), independent of `-v` and `RUST_LOG`. Its batch processor and HTTP
-  client run threads, which don't survive `fork`: `init_logging_with_telemetry`
-  installs an empty `reload` slot, and `Pending::start` fills it in `main`'s
-  post-fork startup step (in the daemon, through `daemonize`'s ready pipe).
-  Never start it before daemonizing. Dropping the `Telemetry` guard after the
-  mount ends sends the last batch.
+  and the log events to an OpenTelemetry collector over OTLP/HTTP
+  (`/v1/traces`, `/v1/logs`), *instead of* writing them to stderr below
+  WARN (warnings and errors go to both, so in the foreground they survive a
+  dead collector; a daemon's stderr goes nowhere). The
+  endpoint decides where events go; `-v`/`-d`/`RUST_LOG` only decide the
+  level (`LogLevel::filter`, shared by stderr and the log exporter), and `-d`
+  still means foreground. Exported logs are limited to `encfs` and
+  `typed_fuse` targets, which keeps the exporter's own events out; an event
+  inside an operation span carries its trace/span IDs, and is also kept as
+  a span event at any log level. Spans and logs leave the host there, so the
+  backing-path-only rule above is what keeps plaintext local. The span
+  layer has its own fixed filter (`encfs` targets at DEBUG), independent of
+  `-v` and `RUST_LOG`. The batch processors and HTTP client run threads,
+  which don't survive `fork`: `init_logging_with_telemetry` installs empty
+  `reload` slots, and `Pending::start` fills them in `main`'s post-fork
+  startup step (in the daemon, through `daemonize`'s ready pipe). Never
+  start it before daemonizing. Until then events still go to stderr, so
+  startup errors reach the terminal; `Pending::exporting` then keeps
+  exported targets below WARN off stderr, while other targets stay at the
+  `LogLevel` level, so the exporter can be debugged (a
+  `dynamic_filter_fn`: a plain `filter_fn` verdict is cached per callsite;
+  it is installed only by `init_logging_with_telemetry`, so `init_logging`
+  keeps a static filter). `install` sets the flag only after the log layer
+  is in place, and `Drop` clears it before removing the layer, so no event
+  is dropped from both. Dropping the `Telemetry` guard after the mount ends
+  switches stderr back on, then sends the last batches. The macOS unified log layer
+  is unaffected by all of this.
 
 ### 12. Daemonization
 - Uses `daemonix` crate
@@ -588,5 +610,5 @@ task test-live           # Live mount tests
 ---
 
 **Last Updated**: October 7, 2026
-**EncFS Version**: 2.0.0-beta.12
+**EncFS Version**: 2.0.0-beta.13
 **Rust Edition**: 2024

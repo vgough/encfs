@@ -88,7 +88,7 @@ fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    encfs::init_logging(false);
+    encfs::init_logging(false, false);
 
     // --- Source directory validation (QUAL-01) ---
 

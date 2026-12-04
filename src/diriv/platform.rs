@@ -25,6 +25,7 @@ use std::io;
 /// sync persists. A user's
 /// `fsyncdir` still flushes in full, so mkdir followed by `fsyncdir` on the
 /// parent stays durable.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn sync_sidecar(file: &File, dir: &File, owner_changed: bool) -> io::Result<()> {
     // Apple's plain `fsync` below covers ownership as well.
     #[cfg(target_vendor = "apple")]
@@ -58,6 +59,7 @@ pub fn sync_sidecar(file: &File, dir: &File, owner_changed: bool) -> io::Result<
 
 /// Opens the directory `dir` so it can be synced: only a descriptor opened
 /// for reading can be, so this needs read access to it.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn open_dir_to_sync(dir: &std::path::Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -75,6 +77,7 @@ pub fn open_dir_to_sync(dir: &std::path::Path) -> io::Result<File> {
 /// `ENOTSUP`, though `fsync` works), so an unsupported `F_FULLFSYNC` falls
 /// back to a plain `fsync`. Other errors, such as `EIO`, are returned rather
 /// than retried, so a failed flush isn't hidden.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn sync_file(file: &File, data_only: bool) -> io::Result<()> {
     let result = if data_only {
         file.sync_data()
@@ -98,6 +101,7 @@ pub fn sync_file(file: &File, data_only: bool) -> io::Result<()> {
 /// filesystem. On Apple platforms, unlike [`sync_file`], it doesn't flush
 /// the drive's cache, which costs far more. Unsupported syncs are skipped,
 /// as there.
+#[tracing::instrument(level = "trace", skip_all)]
 pub fn write_back(file: &File) -> io::Result<()> {
     #[cfg(target_vendor = "apple")]
     let result = fsync(file);
